@@ -167,6 +167,21 @@ Abaixo está o registro cronológico de cada evolução, implementação e corre
   - Cache negativo inteligente no backend (`server.py`) com TTL de 10 minutos para vídeos bloqueados por confirmação de idade ou indisponibilidade, impedindo reexecução infinita do `yt-dlp`.
   - Função `skipUnplayableTrack` no frontend: ignora repetição unitária na faixa com problema, remove da fila pendente e salta diretamente para a próxima música tocável.
   - Suporte nativo ao arquivo `cookies.txt` (formato Netscape) na raiz para autenticação segura no YouTube sem depender de decriptação DPAPI do navegador.
+- **19:40** — Bypass +18 real: cookies logados sozinhos pararam de bastar (YouTube passou a exigir PO Token + solver de desafio JS). Setup completo: provedor de PO Token `bgutil-ytdlp-pot-provider` (servidor Node local em `127.0.0.1:4416`, iniciado por `start_pot_server.bat`) + `yt-dlp-ejs` com runtime Deno. Confirmado com vídeo +18 real.
+
+### 2026-12-25: Correções Pós-Atualização do yt-dlp (Silêncio, BPM Sync & Início Rápido)
+- **Fallback HLS com TTL & pré-aquecimento real**: em `server.py`, o flag permanente `_YOUTUBE_USE_HLS` foi substituído por `_YOUTUBE_USE_HLS_UNTIL` (10 min), com lock single-flight por `video_id` (`_HLS_LOCKS`) e `ensure_youtube_hls_cached()` reutilizado por `prewarm_audio_cache()`. Em `assets/js/player.js`, `updateUpcomingTrackUI()` agora chama `POST /api/audio/prewarm` para a próxima faixa, eliminando a espera entre músicas.
+- **BPM Sync sem ficar acelerado sozinho**: `triggerCrossfade()` agora protege os callbacks tardios de `loadAudioSourceForDeck()` e `toAudio.play()` com `currentTransitionId` e `beatmatchHandled`, evitando que `playbackRate` seja sobrescrito de volta para `beatmatchRate` após a rampa; o watchdog também restaura `currentPlaybackSpeed`.
+- **Eliminador universal de silêncio**: `startTimeMonitor()` passou a medir energia real via `measureRealAudioEnergy()` em todos os modos DJ (não apenas no `drop`), pulando antes do silêncio final (últimos 20 s após 15 s tocados) e detectando/catalogando silêncio inicial no modo `auto`.
+- Cache-busting atualizado em `player_template.html` (`player.js?v=20261225_01`) e `player.html` recompilado.
+- **Otimização de CDN no servidor (`server.py`)**:
+  - Pool HTTPS keep-alive com `urllib3.PoolManager` (`_CDN_POOL`, `256 KB` por chunk), eliminando handshake TCP/TLS repetido em cada `Range` request e seek.
+  - Lock single-flight (`_INFO_LOCKS`) em `get_audio_info()` para impedir chamadas duplicadas ao `yt-dlp` quando `/api/audio/info` e `/api/audio/stream` chegam juntos.
+  - Lookup direto no cache local em disco (`_get_cached_hls_file`) antes de consultar `yt-dlp`/CDN, sobrevivendo a reinícios do servidor.
+  - `prewarm_audio_cache()` agora aquece conexão TLS + primeiros 64 KB na borda da CDN quando em modo direto.
+  - Benchmark local criado em `bench_cdn.py` (6 cenários com CDN simulada, sem risco de rate-limit/403): pontuação geral **97.8/100** (chunk ótimo confirmado em **256 KB** = `129.4 MB/s`).
+  - Tuning adicional no servidor: cache LRU em RAM dos primeiros 256 KB (`_CDN_HEAD_CACHE`, máx 32 faixas, TTL 10 min), instância `yt_dlp.YoutubeDL` reutilizável por thread (`_get_thread_ydl()`), `request_queue_size = 64` e `TCP_NODELAY` no `ThreadingMusicServer`. (`player_skip=["webpage","configs"]` foi revertido por causar `"Sign in to confirm you're not a bot"` no YouTube.)
+  - Benchmark `bench_cdn.py` expandido para 8 cenários: pontuação geral **98.2/100** (C7 RAM head cache `-99.97%`, C8 init `YoutubeDL` `72.59 -> 0.0005 ms/faixa`).
 
 ---
 
@@ -176,7 +191,10 @@ Abaixo está o registro cronológico de cada evolução, implementação e corre
 - **Python 3.10+**
 - **FFmpeg** instalado e adicionado ao `PATH` do sistema.
 - **yt-dlp** (instalado automaticamente via requirements).
-- *(Opcional)* **cookies.txt** na raiz do projeto para liberar músicas com restrição de idade (+18) do YouTube.
+- *(Opcional, para liberar músicas +18 do YouTube)*:
+  - **cookies.txt** na raiz do projeto com uma sessão real e logada do YouTube (conta com idade verificada em `myaccount.google.com`) — cookies anônimos não bastam.
+  - **Servidor de PO Token**: `pip install bgutil-ytdlp-pot-provider`, clonar/compilar `https://github.com/Brainicism/bgutil-ytdlp-pot-provider` e rodar `start_pot_server.bat` (porta `127.0.0.1:4416`) antes de tocar uma faixa restrita.
+  - **Solver de desafio JS**: `pip install yt-dlp-ejs` + runtime **Deno** (`winget install --id DenoLand.Deno -e`).
 
 ### Instalação
 

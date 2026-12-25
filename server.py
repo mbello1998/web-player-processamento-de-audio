@@ -1,14 +1,27 @@
+import collections
+import contextlib
 import http.server
 import json
+import logging
+import os
 import re
 from pathlib import Path
+import socket
 import socketserver
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
+import urllib3
 import yt_dlp
+
+from json_store import file_lock, write_json_atomic
+
+# Log com data/hora e nivel (configurado em run_server). LOG_LEVEL=DEBUG mostra o log de acesso.
+log = logging.getLogger("drophunter")
 
 PORT = 5050
 QUEUE_FILE = Path("pending_queue.json")
@@ -20,7 +33,245 @@ HISTORY_FILE = Path("playback_history.json")
 TRACK_STATS_FILE = Path("track_stats.json")
 
 AUDIO_CACHE = {}
+_HLS_CACHE_DIR = Path(tempfile.gettempdir()) / "drophunter_hls_cache"
+_HLS_LOCKS = {}
+_HLS_LOCKS_GUARD = threading.Lock()
+_INFO_LOCKS = {}
+_INFO_LOCKS_GUARD = threading.Lock()
+_YOUTUBE_USE_HLS_UNTIL = 0.0
+_YOUTUBE_HLS_MODE_TTL = 600  # 10 min: depois tenta URL direta de novo
+_STREAM_CHUNK_SIZE = 262144  # 256 KB por chunk (menos overhead de syscall/write)
+
+# Pool HTTPS keep-alive para reutilizar conexões TCP/TLS com a CDN do YouTube/SoundCloud
+_CDN_POOL = urllib3.PoolManager(
+    num_pools=16,
+    maxsize=32,
+    retries=False,
+    timeout=urllib3.Timeout(connect=5.0, read=15.0),
+)
+
+# Cache em RAM dos primeiros 256 KB das faixas pré-aquecidas (LRU, máx 32 faixas ≈ 8 MB, TTL 10 min)
+_CDN_HEAD_CACHE = collections.OrderedDict()
+_CDN_HEAD_CACHE_LOCK = threading.Lock()
+_CDN_HEAD_CACHE_MAX = 32
+_CDN_HEAD_CACHE_TTL = 600
+_CDN_HEAD_MAX_BYTES = _STREAM_CHUNK_SIZE
+
+def _put_head_cache(video_id, data, content_type, total_size, duration=0):
+    if not video_id or not data or len(data) > _CDN_HEAD_MAX_BYTES:
+        return
+    with _CDN_HEAD_CACHE_LOCK:
+        _CDN_HEAD_CACHE[video_id] = {
+            "data": data,
+            "content_type": content_type,
+            "total_size": total_size,
+            "duration": duration,
+            "time": time.time(),
+        }
+        _CDN_HEAD_CACHE.move_to_end(video_id)
+        while len(_CDN_HEAD_CACHE) > _CDN_HEAD_CACHE_MAX:
+            _CDN_HEAD_CACHE.popitem(last=False)
+
+def _get_head_cache(video_id):
+    with _CDN_HEAD_CACHE_LOCK:
+        entry = _CDN_HEAD_CACHE.get(video_id)
+        if not entry:
+            return None
+        if (time.time() - entry["time"]) >= _CDN_HEAD_CACHE_TTL:
+            _CDN_HEAD_CACHE.pop(video_id, None)
+            return None
+        _CDN_HEAD_CACHE.move_to_end(video_id)
+        return entry
+
+# YoutubeDL reutilizável por thread (evita re-parse de cookies e setup de extratores a cada faixa)
+_THREAD_YDL = threading.local()
+
+def _get_thread_ydl():
+    cookies_path = Path("cookies.txt")
+    try:
+        cookies_mtime = cookies_path.stat().st_mtime if cookies_path.exists() and cookies_path.stat().st_size > 0 else 0
+    except OSError:
+        cookies_mtime = 0
+    ydl = getattr(_THREAD_YDL, "ydl", None)
+    last_mtime = getattr(_THREAD_YDL, "cookies_mtime", -1)
+    if ydl is None or last_mtime != cookies_mtime:
+        ydl_opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "extract_flat": False,
+            "skip_download": True,
+            "socket_timeout": 8,
+            # yt-dlp tenta de novo até 10x por padrão - sem isso, um YouTube lento podia
+            # prender essa chamada por minutos (10 tentativas x 10s) antes de desistir.
+            "retries": 2,
+        }
+        if cookies_mtime > 0:
+            ydl_opts["cookiefile"] = "cookies.txt"
+        ydl = yt_dlp.YoutubeDL(ydl_opts)
+        _THREAD_YDL.ydl = ydl
+        _THREAD_YDL.cookies_mtime = cookies_mtime
+    return ydl
+
+def _get_hls_lock(video_id):
+    with _HLS_LOCKS_GUARD:
+        lock = _HLS_LOCKS.get(video_id)
+        if lock is None:
+            lock = threading.Lock()
+            _HLS_LOCKS[video_id] = lock
+        return lock
+
+def _get_info_lock(video_id):
+    with _INFO_LOCKS_GUARD:
+        lock = _INFO_LOCKS.get(video_id)
+        if lock is None:
+            lock = threading.Lock()
+            _INFO_LOCKS[video_id] = lock
+        return lock
+
+def _get_cached_hls_file(video_id):
+    if not video_id or is_soundcloud_id(video_id):
+        return None
+    # Evita path traversal se vier um id estranho
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", video_id):
+        return None
+    cache_file = _HLS_CACHE_DIR / f"{video_id}.m4a"
+    try:
+        if cache_file.exists() and cache_file.stat().st_size > 0:
+            return cache_file
+    except OSError:
+        return None
+    return None
+
+def ensure_youtube_hls_cached(video_id, duration=0):
+    """Baixa/remuxa HLS (m3u8) para m4a em cache local (single-flight por video_id)."""
+    _HLS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = _HLS_CACHE_DIR / f"{video_id}.m4a"
+
+    if cache_file.exists() and cache_file.stat().st_size > 0:
+        AUDIO_CACHE[video_id] = {"hls": True, "duration": duration or (AUDIO_CACHE.get(video_id) or {}).get("duration", 0), "time": time.time()}
+        return cache_file, duration or (AUDIO_CACHE.get(video_id) or {}).get("duration", 0)
+
+    lock = _get_hls_lock(video_id)
+    with lock:
+        if cache_file.exists() and cache_file.stat().st_size > 0:
+            AUDIO_CACHE[video_id] = {"hls": True, "duration": duration or (AUDIO_CACHE.get(video_id) or {}).get("duration", 0), "time": time.time()}
+            return cache_file, duration or (AUDIO_CACHE.get(video_id) or {}).get("duration", 0)
+
+        ydl_opts = {
+            "format": "bestaudio[protocol*=m3u8]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": False,
+            "skip_download": True,
+            "socket_timeout": 10,
+            "retries": 2,
+        }
+        if Path("cookies.txt").exists() and Path("cookies.txt").stat().st_size > 0:
+            ydl_opts["cookiefile"] = "cookies.txt"
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+                hls_url = info.get("url")
+                duration = duration or info.get("duration") or 0
+        except Exception as e:
+            log.warning(f"stream: fallback HLS falhou ao extrair {video_id}: {e}")
+            return None, duration
+
+        if not hls_url:
+            return None, duration
+
+        tmp_file = _HLS_CACHE_DIR / f"{video_id}.{threading.get_ident()}.tmp.m4a"
+        try:
+            res = subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", hls_url, "-vn", "-c:a", "copy", "-movflags", "+faststart", str(tmp_file)],
+                capture_output=True,
+                timeout=60,
+            )
+            if res.returncode != 0 or not tmp_file.exists() or tmp_file.stat().st_size == 0:
+                err = res.stderr.decode("utf-8", "ignore").strip()
+                log.warning(f"stream: ffmpeg HLS falhou para {video_id}: {err}")
+                tmp_file.unlink(missing_ok=True)
+                return None, duration
+            tmp_file.replace(cache_file)
+        except Exception as e:
+            log.warning(f"stream: erro no fallback HLS de {video_id}: {e}")
+            tmp_file.unlink(missing_ok=True)
+            return None, duration
+
+        AUDIO_CACHE[video_id] = {"hls": True, "duration": duration, "time": time.time()}
+        return cache_file, duration
+
+REMOTE_LOCK = threading.RLock()
+REMOTE_STATE = {
+    "track": None,
+    "isPlaying": False,
+    "currentTime": 0.0,
+    "duration": 0.0,
+    "volume": 100,
+    "activePlayerId": None,
+    "updatedAt": 0.0,
+}
+REMOTE_COMMANDS = []
+REMOTE_CMD_SEQ = 0
 AUDIO_CACHE_TTL = 3600  # 1 hora para evitar expiração de token do YouTube
+
+# Serializa toda leitura-modificação-escrita dos JSONs compartilhados (fila, biblioteca,
+# histórico, estatísticas) - sem isso, duas requisições quase simultâneas no ThreadingMixIn
+# podem se atropelar e uma escrita se perder (ex.: dois "Favoritar" rápidos na mesma faixa).
+# RLock (reentrante): load_track_stats() pega a trava pra sincronizar com o histórico e também
+# é chamada de dentro de handlers que já estão segurando a trava (/api/curation/play, /skip).
+class _DeferringRLock:
+    """RLock que adia tarefas pedidas durante a trava para logo depois de solta-la (ainda na
+    mesma thread, antes da resposta). Usado para recompilar o player.html (~1,5 MB) sem
+    bloquear stats/fila/historico/curadoria, que dependem da mesma trava."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._local.depth = getattr(self._local, "depth", 0) + 1
+        return self
+
+    def __exit__(self, *exc):
+        self._local.depth -= 1
+        tarefas = []
+        if self._local.depth == 0:
+            tarefas, self._local.tasks = getattr(self._local, "tasks", []), []
+        self._lock.release()
+        for fn, args in tarefas:
+            fn(*args)
+        return False
+
+    def after_release(self, fn, *args):
+        if getattr(self._local, "depth", 0):
+            self._local.tasks = getattr(self._local, "tasks", []) + [(fn, args)]
+        else:
+            fn(*args)
+
+
+_FILE_LOCK = _DeferringRLock()
+_REBUILD_LOCK = threading.Lock()  # uma recompilacao do player.html por vez
+
+
+def rebuild_player(contexto: str) -> None:
+    with _REBUILD_LOCK:
+        try:
+            import build_full_player
+            build_full_player.rebuild_player_html()
+        except Exception as err:
+            log.error("%s: %s", contexto, err)
+
+
+class StoreReadError(Exception):
+    """O arquivo existe mas nao deu pra ler (corrompido, bloqueado). Quem vai GRAVAR em cima
+    precisa parar aqui: seguir com []/{} apagaria a fila/biblioteca/historico/estatisticas."""
+
+
 
 # Prefixo usado no próprio campo video_id para identificar faixas vindas do SoundCloud
 # (ex.: "sc:2348326208"), em vez de criar um campo "source" novo que precisaria ser
@@ -41,78 +292,75 @@ def get_audio_info(video_id, force_refresh=False):
                 return None
         elif (time.time() - cached.get("time", 0)) < AUDIO_CACHE_TTL:
             return cached
-    try:
-        ydl_opts = {
-            "format": "bestaudio[ext=m4a]/bestaudio/best",
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": False,
-            "skip_download": True,
-            "socket_timeout": 10,
-            # yt-dlp tenta de novo até 10x por padrão - sem isso, um YouTube lento podia
-            # prender essa chamada por minutos (10 tentativas x 10s) antes de desistir.
-            "retries": 2,
-        }
-        if Path("cookies.txt").exists() and Path("cookies.txt").stat().st_size > 0:
-            ydl_opts["cookiefile"] = "cookies.txt"
 
-        if is_soundcloud_id(video_id):
-            sc_track_id = video_id[len(SOUNDCLOUD_ID_PREFIX):]
-            source_url = f"https://api.soundcloud.com/tracks/{sc_track_id}"
-        else:
-            source_url = f"https://www.youtube.com/watch?v={video_id}"
+    # Single-flight por video_id: /api/audio/info e /api/audio/stream simultâneos não chamam yt-dlp 2x
+    with _get_info_lock(video_id):
+        cached = AUDIO_CACHE.get(video_id)
+        if not force_refresh and cached:
+            if cached.get("error"):
+                if (time.time() - cached.get("time", 0)) < 600:
+                    return None
+            elif (time.time() - cached.get("time", 0)) < AUDIO_CACHE_TTL:
+                return cached
+        try:
+            if is_soundcloud_id(video_id):
+                sc_track_id = video_id[len(SOUNDCLOUD_ID_PREFIX):]
+                source_url = f"https://api.soundcloud.com/tracks/{sc_track_id}"
+            else:
+                source_url = f"https://www.youtube.com/watch?v={video_id}"
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl = _get_thread_ydl()
             info = ydl.extract_info(source_url, download=False)
-            url = info.get("url")
-            http_headers = info.get("http_headers") or {}
-            if not url:
-                formats = info.get("formats", [])
-                audio_formats = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none"]
-                if audio_formats:
-                    m4a_fmts = [f for f in audio_formats if f.get("ext") == "m4a"]
-                    chosen = m4a_fmts[-1] if m4a_fmts else audio_formats[-1]
-                    url = chosen.get("url")
-                    if chosen.get("http_headers"):
-                        http_headers.update(chosen["http_headers"])
-                elif formats:
-                    chosen = formats[-1]
-                    url = chosen.get("url")
-                    if chosen.get("http_headers"):
-                        http_headers.update(chosen["http_headers"])
-            
-            duration = info.get("duration") or 0
-            ext = info.get("ext") or "m4a"
-            res = {
-                "url": url,
-                "duration": duration,
-                "ext": ext,
-                "http_headers": http_headers,
+            if True:
+                url = info.get("url")
+                http_headers = info.get("http_headers") or {}
+                if not url:
+                    formats = info.get("formats", [])
+                    audio_formats = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none"]
+                    if audio_formats:
+                        m4a_fmts = [f for f in audio_formats if f.get("ext") == "m4a"]
+                        chosen = m4a_fmts[-1] if m4a_fmts else audio_formats[-1]
+                        url = chosen.get("url")
+                        if chosen.get("http_headers"):
+                            http_headers.update(chosen["http_headers"])
+                    elif formats:
+                        chosen = formats[-1]
+                        url = chosen.get("url")
+                        if chosen.get("http_headers"):
+                            http_headers.update(chosen["http_headers"])
+
+                duration = info.get("duration") or 0
+                ext = info.get("ext") or "m4a"
+                res = {
+                    "url": url,
+                    "duration": duration,
+                    "ext": ext,
+                    "http_headers": http_headers,
+                    "time": time.time()
+                }
+                if url:
+                    AUDIO_CACHE[video_id] = res
+                return res
+        except Exception as e:
+            err_str = str(e)
+            is_age = "Sign in to confirm your age" in err_str or "inappropriate for some users" in err_str
+            is_unavail = "Video unavailable" in err_str or "This video is not available" in err_str or "Private video" in err_str
+
+            # Armazena em cache de erro para não travar o servidor em loop de retentativas
+            AUDIO_CACHE[video_id] = {
+                "url": None,
+                "error": "age_restricted" if is_age else "unavailable",
+                "message": err_str,
                 "time": time.time()
             }
-            if url:
-                AUDIO_CACHE[video_id] = res
-            return res
-    except Exception as e:
-        err_str = str(e)
-        is_age = "Sign in to confirm your age" in err_str or "inappropriate for some users" in err_str
-        is_unavail = "Video unavailable" in err_str or "This video is not available" in err_str or "Private video" in err_str
 
-        # Armazena em cache de erro para não travar o servidor em loop de retentativas
-        AUDIO_CACHE[video_id] = {
-            "url": None,
-            "error": "age_restricted" if is_age else "unavailable",
-            "message": err_str,
-            "time": time.time()
-        }
-
-        if is_age:
-            print(f"[Aviso] YouTube ({video_id}) requer confirmação de idade (+18). Adicione um arquivo 'cookies.txt' na raiz do projeto para desbloquear.")
-        elif is_unavail:
-            print(f"[Aviso] Vídeo indisponível ou excluído no YouTube ({video_id}).")
-        else:
-            print(f"Erro ao extrair áudio de {video_id}: {e}")
-        return None
+            if is_age:
+                log.warning(f"YouTube ({video_id}) requer confirmação de idade (+18). Adicione um arquivo 'cookies.txt' na raiz do projeto para desbloquear.")
+            elif is_unavail:
+                log.warning(f"Vídeo indisponível ou excluído no YouTube ({video_id}).")
+            else:
+                log.error(f"Erro ao extrair áudio de {video_id}: {e}")
+            return None
 
 def get_direct_audio_url(video_id):
     info = get_audio_info(video_id)
@@ -121,11 +369,49 @@ def get_direct_audio_url(video_id):
 def prewarm_audio_cache(video_ids):
     def _worker():
         for vid in video_ids:
-            if vid and vid not in AUDIO_CACHE:
-                try:
-                    get_audio_info(vid)
-                except Exception:
-                    pass
+            if not vid:
+                continue
+            try:
+                if _get_cached_hls_file(vid):
+                    continue
+                if not is_soundcloud_id(vid) and _YOUTUBE_USE_HLS_UNTIL > time.time():
+                    cached = AUDIO_CACHE.get(vid)
+                    if not (cached and cached.get("hls")):
+                        ensure_youtube_hls_cached(vid, cached.get("duration", 0) if cached else 0)
+                else:
+                    info = get_audio_info(vid)
+                    # Aquece conexão TCP/TLS + primeiros 256 KB em RAM (_CDN_HEAD_CACHE)
+                    if info and info.get("url") and not _get_head_cache(vid):
+                        headers = {
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+                            "Accept": "*/*",
+                            "Accept-Encoding": "identity",
+                            "Range": f"bytes=0-{_CDN_HEAD_MAX_BYTES - 1}",
+                        }
+                        if info.get("http_headers"):
+                            headers.update(info["http_headers"])
+                        resp = None
+                        try:
+                            resp = _CDN_POOL.request("GET", info["url"], headers=headers, preload_content=False)
+                            if resp.status in (200, 206):
+                                head_data = resp.read(_CDN_HEAD_MAX_BYTES)
+                                ct = resp.headers.get("Content-Type", "audio/mp4")
+                                total_size = 0
+                                cr = resp.headers.get("Content-Range", "")
+                                if "/" in cr:
+                                    tail = cr.rsplit("/", 1)[-1].strip()
+                                    if tail.isdigit():
+                                        total_size = int(tail)
+                                elif resp.status == 200 and resp.headers.get("Content-Length", "").isdigit():
+                                    total_size = int(resp.headers.get("Content-Length"))
+                                _put_head_cache(vid, head_data, ct, total_size, info.get("duration", 0))
+                        except Exception:
+                            pass
+                        finally:
+                            if resp is not None:
+                                resp.release_conn()
+            except Exception:
+                pass
     threading.Thread(target=_worker, daemon=True).start()
 
 
@@ -211,7 +497,7 @@ def run_music_search(query: str, engine: str, excluded_ids: set, results: list, 
                     item.update(extra_fields)
                 results.append(item)
     except Exception as ex:
-        print(f"Erro ao buscar no {'SoundCloud' if engine == 'soundcloud' else 'YouTube'} ({query}): {ex}")
+        log.error(f"Erro ao buscar no {'SoundCloud' if engine == 'soundcloud' else 'YouTube'} ({query}): {ex}")
 
 
 def resolve_single_track(title: str, artist: str = "", duration_hint: int = None):
@@ -247,7 +533,7 @@ def resolve_single_track(title: str, artist: str = "", duration_hint: int = None
                     "source": engine,
                 }
         except Exception as ex:
-            print(f"Erro ao resolver '{query}' no {engine}: {ex}")
+            log.error(f"Erro ao resolver '{query}' no {engine}: {ex}")
 
     return None
 
@@ -377,25 +663,33 @@ GENRE_SEARCH_QUERIES = {
 
 _QUEUE_CACHE = {"mtime": 0.0, "data": []}
 
-def load_queue() -> list[dict]:
+def load_queue(strict: bool = False) -> list[dict]:
+    # copia, como load_library: os handlers fazem append antes de salvar
     if not QUEUE_FILE.exists():
         return []
     try:
         mtime = QUEUE_FILE.stat().st_mtime
-        if mtime == _QUEUE_CACHE["mtime"] and _QUEUE_CACHE["data"]:
-            return _QUEUE_CACHE["data"]
-        with open(QUEUE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        if mtime != _QUEUE_CACHE["mtime"] or not _QUEUE_CACHE["data"]:
+            with open(QUEUE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
             _QUEUE_CACHE["mtime"] = mtime
             _QUEUE_CACHE["data"] = data
-            return data
-    except Exception:
-        return _QUEUE_CACHE["data"]
+    except Exception as e:
+        if strict:
+            raise StoreReadError(f"{QUEUE_FILE}: {e}") from e
+    return [dict(t) for t in _QUEUE_CACHE["data"]]
+
+
+@contextlib.contextmanager
+def queue_lock():
+    # trava das threads deste servidor + trava entre processos (o sync_pending_queue.py roda
+    # como subprocesso e tambem le-modifica-grava pending_queue.json)
+    with _FILE_LOCK, file_lock(QUEUE_FILE):
+        yield
 
 
 def save_queue(queue: list[dict]) -> None:
-    with open(QUEUE_FILE, "w", encoding="utf-8") as f:
-        json.dump(queue, f, ensure_ascii=False, indent=2)
+    write_json_atomic(QUEUE_FILE, queue)
     try:
         _QUEUE_CACHE["mtime"] = QUEUE_FILE.stat().st_mtime
         _QUEUE_CACHE["data"] = queue
@@ -403,51 +697,135 @@ def save_queue(queue: list[dict]) -> None:
         pass
 
 
+_LIBRARY_CACHE = {"mtime": 0.0, "data": []}
+
+def _copy_tracks(tracks: list[dict]) -> list[dict]:
+    # Cópia da lista E de cada faixa: os handlers mutam no lugar (insert, t["category"] = ...)
+    # antes de salvar - se a gravação falhar, o cache não pode ficar com um estado que não
+    # está no disco. Copiar 725 dicts rasos custa ~0,2 ms, bem menos que reparsear o JSON.
+    return [dict(t) for t in tracks]
+
+
+
+
+def load_library(strict: bool = False) -> list[dict]:
+    """Lê complete_library.json com cache por mtime - evita reparsear 725+ faixas do
+    disco em toda busca/descoberta/curadoria. Sempre devolve uma cópia própria do chamador.
+    strict=True (caminhos que gravam): leitura que falha levanta StoreReadError."""
+    if not LIBRARY_FILE.exists():
+        return []
+    try:
+        mtime = LIBRARY_FILE.stat().st_mtime
+        if mtime != _LIBRARY_CACHE["mtime"] or not _LIBRARY_CACHE["data"]:
+            with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            _LIBRARY_CACHE["mtime"] = mtime
+            _LIBRARY_CACHE["data"] = data
+    except Exception as e:
+        if strict:
+            raise StoreReadError(f"{LIBRARY_FILE}: {e}") from e
+    return _copy_tracks(_LIBRARY_CACHE["data"])
+
+
+def save_library(lib: list[dict]) -> None:
+    write_json_atomic(LIBRARY_FILE, lib)
+    # só chega aqui se a gravação deu certo: aí sim o cache passa a refletir o disco
+    try:
+        _LIBRARY_CACHE["mtime"] = LIBRARY_FILE.stat().st_mtime
+        _LIBRARY_CACHE["data"] = _copy_tracks(lib)
+    except Exception:
+        pass
+
+
+# Catálogo do Spotify (~1,3 MB): mesmo cache por mtime, mas guardando a resposta já
+# serializada - o custo era reparsear e reserializar o arquivo inteiro a cada requisição.
+SPOTIFY_CATALOG_FILE = Path("spotify_playlists_catalog.json")
+_SPOTIFY_CACHE = {"mtime": None, "body": b"{}"}
+
+
+def spotify_catalog_body() -> bytes:
+    if not SPOTIFY_CATALOG_FILE.exists():
+        return b"{}"
+    try:
+        mtime = SPOTIFY_CATALOG_FILE.stat().st_mtime
+        if mtime != _SPOTIFY_CACHE["mtime"]:
+            with open(SPOTIFY_CATALOG_FILE, "r", encoding="utf-8") as f:
+                catalog = json.load(f)
+            _SPOTIFY_CACHE["body"] = json.dumps(catalog, ensure_ascii=False).encode("utf-8")
+            _SPOTIFY_CACHE["mtime"] = mtime
+    except Exception:
+        # arquivo corrompido/no meio de uma escrita: mantém a última versão boa
+        # (antes virava {} - na primeira leitura sem cache continua sendo {})
+        pass
+    return _SPOTIFY_CACHE["body"]
+
+
+def load_history(strict: bool = False) -> list[dict]:
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        if strict:
+            raise StoreReadError(f"{HISTORY_FILE}: {e}") from e
+        return []
+
+
+def save_history(history: list[dict]) -> None:
+    write_json_atomic(HISTORY_FILE, history)
+
+
 # --- CURADORIA DE MÚSICAS (ASSISTIDA POR IA) ---
 # Guarda, por faixa, quantas vezes ela tocou até o fim/crossfade natural (plays) vs quantas
 # vezes o usuário pulou ela manualmente ainda no começo (skips) - é o sinal real de "gosto"
 # usado pra sugerir o que promover (toca muito, quase nunca pulada) e o que tirar da rotação
 # (pulada na maioria das vezes que toca).
-def load_track_stats() -> dict:
+def load_track_stats(strict: bool = False) -> dict:
+    # Lê track_stats.json e sincroniza com o histórico de reprodução real (playback_history.json).
+    # Tudo sob _FILE_LOCK: isto lê-modifica-grava track_stats.json e é chamado por GETs também
+    # (curadoria/discover) - sem a trava, um /api/curation/play no meio perdia o incremento.
+    with _FILE_LOCK:
+        return _load_and_sync_track_stats(strict)
+
+
+def _load_and_sync_track_stats(strict: bool = False) -> dict:
     stats = {}
     if TRACK_STATS_FILE.exists():
         try:
             with open(TRACK_STATS_FILE, "r", encoding="utf-8") as f:
                 stats = json.load(f)
-        except Exception:
-            stats = {}
-
-    # Sincroniza e reaproveita todo o histórico de reprodução real (playback_history.json)
-    if HISTORY_FILE.exists():
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                history = json.load(f)
-            counts = {}
-            for item in history:
-                vid = item.get("video_id")
-                if vid:
-                    counts[vid] = counts.get(vid, 0) + 1
-
-            modified = False
-            for vid, count in counts.items():
-                entry = stats.setdefault(vid, {"plays": 0, "skips": 0, "last_played": None})
-                if entry.get("plays", 0) < count:
-                    entry["plays"] = count
-                    modified = True
-            if modified:
-                save_track_stats(stats)
         except Exception as e:
-            print("Erro ao sincronizar histórico com track_stats:", e)
+            if strict:
+                raise StoreReadError(f"{TRACK_STATS_FILE}: {e}") from e
+            # GET (curadoria): nao sincroniza nem grava por cima - perderia plays/skips
+            log.error("track_stats.json ilegivel, curadoria sem estatisticas: %s", e)
+            return {}
+    try:
+        history = load_history()
+        counts = {}
+        for item in history:
+            vid = item.get("video_id")
+            if vid:
+                counts[vid] = counts.get(vid, 0) + 1
+
+        modified = False
+        for vid, count in counts.items():
+            entry = stats.setdefault(vid, {"plays": 0, "skips": 0, "last_played": None})
+            if entry.get("plays", 0) < count:
+                entry["plays"] = count
+                modified = True
+        if modified:
+            save_track_stats(stats)
+    except Exception as e:
+        log.error("Erro ao sincronizar histórico com track_stats: %s", e)
 
     return stats
 
 
 def save_track_stats(stats: dict) -> None:
-    try:
-        with open(TRACK_STATS_FILE, "w", encoding="utf-8") as f:
-            json.dump(stats, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print("Erro ao salvar track_stats.json:", e)
+    # sem try: em /api/stats/play|skip a falha precisa virar 500 (antes respondia success sem salvar)
+    write_json_atomic(TRACK_STATS_FILE, stats)
 
 
 CURATION_MIN_SAMPLES = 3  # amostra mínima pra uma faixa virar favorita confirmada (>= 3 plays)
@@ -457,25 +835,14 @@ CURATION_REMOVE_MIN_SKIP_RATE = 0.50
 
 def build_curation_suggestions() -> dict:
     stats = load_track_stats()
-    lib = []
-    if LIBRARY_FILE.exists():
-        try:
-            with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                lib = json.load(f)
-        except Exception:
-            lib = []
+    lib = load_library()
     lib_by_id = {t.get("video_id"): t for t in lib if t.get("video_id")}
 
     history_tracks = {}
-    if HISTORY_FILE.exists():
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                for h in json.load(f):
-                    vid = h.get("video_id")
-                    if vid and vid not in history_tracks:
-                        history_tracks[vid] = h
-        except Exception:
-            pass
+    for h in load_history():
+        vid = h.get("video_id")
+        if vid and vid not in history_tracks:
+            history_tracks[vid] = h
 
     promote, remove_candidates, in_observation = [], [], []
     for vid, s in stats.items():
@@ -528,39 +895,51 @@ def build_curation_suggestions() -> dict:
     }
 
 
-def load_seen_ids() -> set[str]:
+def load_seen_ids(strict: bool = False) -> set[str]:
     if not SEEN_FILE.exists():
         return set()
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
             return set(data) if isinstance(data, list) else set()
-    except Exception:
+    except Exception as e:
+        if strict:
+            raise StoreReadError(f"{SEEN_FILE}: {e}") from e
         return set()
 
 
 def save_seen_ids(seen: set[str]) -> None:
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen), f, ensure_ascii=False, indent=2)
+    # Só acrescenta: todos os chamadores carregam, somam ids novos e salvam - às vezes depois de
+    # minutos buscando no YouTube. Mesclar com o que está no disco, sob a trava, garante que
+    # duas descobertas/favoritos simultâneos não apaguem os ids "já vistos" um do outro.
+    with _FILE_LOCK:
+        try:
+            merged = load_seen_ids(strict=True) | set(seen)
+        except StoreReadError as e:
+            # "ja vistos" e conveniencia: melhor nao gravar do que apagar a lista inteira
+            log.error("seen_suggested_ids.json ilegivel, nao gravado: %s", e)
+            return
+        write_json_atomic(SEEN_FILE, sorted(merged))
 
 
 def get_next_query(category: str) -> str:
     queries = GENRE_SEARCH_QUERIES.get(category) or GENRE_SEARCH_QUERIES["Outros"]
-    rotation = {}
-    if ROTATION_FILE.exists():
+    # sob a trava: duas descobertas simultâneas liam o mesmo índice e repetiam a busca
+    with _FILE_LOCK:
+        rotation = {}
+        if ROTATION_FILE.exists():
+            try:
+                with open(ROTATION_FILE, "r", encoding="utf-8") as f:
+                    rotation = json.load(f)
+            except Exception:
+                pass
+        curr_idx = rotation.get(category, 0)
+        query = queries[curr_idx % len(queries)]
+        rotation[category] = curr_idx + 1
         try:
-            with open(ROTATION_FILE, "r", encoding="utf-8") as f:
-                rotation = json.load(f)
+            write_json_atomic(ROTATION_FILE, rotation)
         except Exception:
-            pass
-    curr_idx = rotation.get(category, 0)
-    query = queries[curr_idx % len(queries)]
-    rotation[category] = curr_idx + 1
-    try:
-        with open(ROTATION_FILE, "w", encoding="utf-8") as f:
-            json.dump(rotation, f)
-    except Exception:
-        pass
+            pass  # rotação é só conveniência: perder um avanço não pode derrubar a descoberta
     return query
 
 
@@ -571,13 +950,7 @@ def discover_tracks(category: str, custom_query: str = None, seed_bpm: int = Non
     # Exclusão de duplicatas apenas para descobertas/sugestões automáticas (não na pesquisa do usuário)
     if not custom_query:
         # 1. Biblioteca completa do usuário (725 faixas)
-        if LIBRARY_FILE.exists():
-            try:
-                with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                    lib = json.load(f)
-                    excluded_ids.update(t.get("video_id") for t in lib if t.get("video_id"))
-            except Exception:
-                pass
+        excluded_ids.update(t.get("video_id") for t in load_library() if t.get("video_id"))
 
         # 2. Músicas já adicionadas à fila
         queue = load_queue()
@@ -626,13 +999,7 @@ def discover_related_tracks(title: str, artist: str, category: str, current_vide
     excluded_ids = set()
     if current_video_id:
         excluded_ids.add(current_video_id)
-    if LIBRARY_FILE.exists():
-        try:
-            with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                lib = json.load(f)
-                excluded_ids.update(t.get("video_id") for t in lib if t.get("video_id"))
-        except Exception:
-            pass
+    excluded_ids.update(t.get("video_id") for t in load_library() if t.get("video_id"))
 
     queue = load_queue()
     excluded_ids.update(t.get("video_id") for t in queue if t.get("video_id"))
@@ -736,13 +1103,7 @@ def build_curation_discovery(limit: int = 15) -> dict:
             artists.append(a)
 
     excluded_ids = set()
-    if LIBRARY_FILE.exists():
-        try:
-            with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                lib = json.load(f)
-                excluded_ids.update(t.get("video_id") for t in lib if t.get("video_id"))
-        except Exception:
-            pass
+    excluded_ids.update(t.get("video_id") for t in load_library() if t.get("video_id"))
     excluded_ids.update(t.get("video_id") for t in load_queue() if t.get("video_id"))
     seen_ids = load_seen_ids()
     excluded_ids.update(seen_ids)
@@ -854,13 +1215,7 @@ def search_tracks(query: str, category: str = "", limit: int = 15) -> dict:
     """Pesquisa livre: busca tanto na biblioteca local (725+ músicas) quanto no YouTube com IA."""
     query = (query or "").strip()
     lib_matches = []
-    library_tracks = []
-    if LIBRARY_FILE.exists():
-        try:
-            with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                library_tracks = json.load(f)
-        except Exception:
-            library_tracks = []
+    library_tracks = load_library()
 
     lib_vids = {t.get("video_id") for t in library_tracks if t.get("video_id")}
 
@@ -888,7 +1243,7 @@ def search_tracks(query: str, category: str = "", limit: int = 15) -> dict:
                 if not cat or cat == "Personalizada" or cat not in OFFICIAL_CATEGORIES:
                     t["category"] = resolve_official_category(t.get("title", ""), t.get("artist", ""))
         except Exception as err:
-            print("Erro ao buscar novidades no YouTube:", err)
+            log.error("Erro ao buscar novidades no YouTube: %s", err)
             yt_tracks = []
 
     combined = list(lib_matches)
@@ -925,9 +1280,61 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Expires", "0")
         super().end_headers()
 
-    def send_json(self, data, status=200):
+    # HTTP/1.1: o navegador reusa a conexao (keep-alive) em vez de abrir uma nova por requisicao.
+    # Exige que TODA resposta diga onde termina (Content-Length) ou feche a conexao - ver
+    # send_response/handle_one_request abaixo e o stream de audio.
+    protocol_version = "HTTP/1.1"
+    IDLE_TIMEOUT = 75  # s esperando a proxima requisicao numa conexao parada (libera a thread)
+
+    def handle_one_request(self):
+        self._responded = False
+        # timeout so na espera ocioso; parse_request tira antes de processar (stream longo nao cai)
+        self.connection.settimeout(self.IDLE_TIMEOUT)
+        super().handle_one_request()
+        if not self._responded:
+            # rede de seguranca: caminho que terminou sem responder fecha a conexao,
+            # como no HTTP/1.0 - senao o navegador ficaria esperando a resposta
+            self.close_connection = True
+
+    def parse_request(self):
+        ok = super().parse_request()
+        self.connection.settimeout(None)
+        return ok
+
+    def send_response(self, code, message=None):
+        self._responded = True
+        super().send_response(code, message)
+
+    def fail(self, err):
+        # detalhe (stack trace, caminho de arquivo) so no log; o cliente recebe mensagem fixa
+        log.error("erro em %s %s: %s", self.command, self.path, err, exc_info=err)
+        if getattr(self, "_responded", False):
+            self.close_connection = True  # resposta ja comecou: a conexao ficou inconsistente
+            return
+        msg = "storage file unreadable; nothing was written" if isinstance(err, StoreReadError) else "internal server error"
         try:
-            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_json({"error": msg}, status=500)
+        except Exception:
+            self.close_connection = True
+
+    # log de acesso em DEBUG (terminal quieto); 5xx em WARNING; erros do http.server em WARNING
+    def log_request(self, code="-", size="-"):
+        code_i = code.value if hasattr(code, "value") else (int(code) if str(code).isdigit() else 0)
+        (log.warning if code_i >= 500 else log.debug)('%s "%s" %s', self.address_string(), self.requestline, code)
+
+    def log_error(self, format, *args):
+        msg = format % args
+        # conexao keep-alive ociosa fechada pelo IDLE_TIMEOUT: fim normal, nao alerta
+        (log.debug if msg.startswith("Request timed out") else log.warning)("%s %s", self.address_string(), msg)
+
+    def log_message(self, format, *args):
+        log.debug("%s %s", self.address_string(), format % args)
+
+    def send_json(self, data, status=200):
+        self.send_json_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"), status)
+
+    def send_json_bytes(self, body: bytes, status=200):
+        try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -941,6 +1348,7 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(200)
+        self.send_header("Content-Length", "0")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -952,15 +1360,24 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
             path = parsed.path
 
             if path == "/api/history":
-                history = []
-                history_file = HISTORY_FILE
-                if history_file.exists():
-                    try:
-                        with open(history_file, "r", encoding="utf-8") as f:
-                            history = json.load(f)
-                    except Exception:
-                        history = []
-                self.send_json({"history": history})
+                self.send_json({"history": load_history()})
+                return
+
+            if path == "/api/remote/state":
+                params = urllib.parse.parse_qs(parsed.query)
+                try:
+                    after_seq = int(params.get("after", ["0"])[0])
+                except ValueError:
+                    after_seq = 0
+                with REMOTE_LOCK:
+                    cmds = [c for c in REMOTE_COMMANDS if c["id"] > after_seq]
+                    state_copy = dict(REMOTE_STATE)
+                    last_seq = REMOTE_CMD_SEQ
+                self.send_json({
+                    "state": state_copy,
+                    "commands": cmds,
+                    "lastSeq": last_seq,
+                })
                 return
 
             if path == "/api/queue":
@@ -987,15 +1404,7 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
             if path == "/api/spotify/playlists":
-                catalog = {}
-                sp_file = Path("spotify_playlists_catalog.json")
-                if sp_file.exists():
-                    try:
-                        with open(sp_file, "r", encoding="utf-8") as f:
-                            catalog = json.load(f)
-                    except Exception:
-                        catalog = {}
-                self.send_json(catalog)
+                self.send_json_bytes(spotify_catalog_body())
                 return
 
             if path == "/api/curation/suggestions":
@@ -1022,21 +1431,10 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
 
                 # Se veio apenas video_id, busca os metadados na biblioteca ou histórico
                 if vid and not title:
-                    lib = []
-                    if LIBRARY_FILE.exists():
-                        try:
-                            with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                                lib = json.load(f)
-                        except Exception:
-                            pass
+                    lib = load_library()
                     t_match = next((t for t in lib if t.get("video_id") == vid), None)
-                    if not t_match and HISTORY_FILE.exists():
-                        try:
-                            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                                h_list = json.load(f)
-                                t_match = next((t for t in h_list if t.get("video_id") == vid), None)
-                        except Exception:
-                            pass
+                    if not t_match:
+                        t_match = next((t for t in load_history() if t.get("video_id") == vid), None)
                     if t_match:
                         title = t_match.get("title", "")
                         artist = t_match.get("artist", "")
@@ -1123,28 +1521,115 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
             return super().do_GET()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError, OSError) as e:
             if isinstance(e, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError)) or getattr(e, "winerror", None) in (10053, 10054):
+                self.close_connection = True
                 return
-            import traceback
-            traceback.print_exc()
-            try:
-                self.send_json({"error": str(e)}, status=500)
-            except Exception:
-                pass
+            self.fail(e)
         except Exception as err:
-            import traceback
-            traceback.print_exc()
-            try:
-                self.send_json({"error": str(err)}, status=500)
-            except Exception:
-                pass
+            self.fail(err)
+
+    def _serve_file_with_range(self, file_path, content_type="audio/mp4", duration=0):
+        size = file_path.stat().st_size
+        range_hdr = self.headers.get("Range")
+        start, end = 0, size - 1
+        status = 200
+
+        if range_hdr and range_hdr.startswith("bytes="):
+            spec = range_hdr[6:].split(",")[0].strip()
+            parts = spec.split("-", 1)
+            if parts[0]:
+                start = int(parts[0])
+                end = int(parts[1]) if parts[1] else size - 1
+            elif parts[1]:
+                start = max(0, size - int(parts[1]))
+            end = min(end, size - 1)
+            if start > end or start >= size:
+                self.send_error(416, "Requested Range Not Satisfiable")
+                return True
+            status = 206
+
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if duration:
+            self.send_header("X-Audio-Duration", str(duration))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
+        self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges, X-Audio-Duration")
+        self.end_headers()
+
+        try:
+            with open(file_path, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(_STREAM_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError, OSError):
+            self.close_connection = True
+        return True
+
+    def _stream_youtube_hls_ffmpeg(self, video_id, duration=0):
+        """Fallback when direct YouTube CDN URLs return 403/410: remux HLS (m3u8) to cached m4a for full Range/duration support."""
+        cache_file, duration = ensure_youtube_hls_cached(video_id, duration)
+        if not cache_file:
+            return False
+        return self._serve_file_with_range(cache_file, "audio/mp4", duration)
 
     def handle_audio_stream(self, video_id):
+        global _YOUTUBE_USE_HLS_UNTIL
         range_hdr = self.headers.get("Range")
-        
+
         cached = AUDIO_CACHE.get(video_id)
         if cached and cached.get("error"):
             self.send_error(404, f"Audio unavailable: {cached.get('error')}")
             return
+
+        # Cache local em disco sobrevive a reinícios do servidor (< 5ms por Range request)
+        disk_file = _get_cached_hls_file(video_id)
+        if disk_file is not None:
+            dur = cached.get("duration", 0) if cached else 0
+            if self._serve_file_with_range(disk_file, "audio/mp4", dur):
+                return
+
+        # Cache em RAM dos primeiros 256 KB para respostas de probe/início ultrarrápidas (< 0.5ms)
+        if range_hdr and range_hdr.startswith("bytes="):
+            head = _get_head_cache(video_id)
+            if head is not None:
+                spec = range_hdr[6:].split(",")[0].strip()
+                if "-" in spec:
+                    p0, p1 = spec.split("-", 1)
+                    if p0.isdigit() and p1.isdigit():
+                        start_b, end_b = int(p0), int(p1)
+                        hdata = head["data"]
+                        if 0 <= start_b <= end_b < len(hdata):
+                            chunk = hdata[start_b : end_b + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", head["content_type"])
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Content-Length", str(len(chunk)))
+                            total_sz = head["total_size"] or "*"
+                            self.send_header("Content-Range", f"bytes {start_b}-{end_b}/{total_sz}")
+                            if head["duration"]:
+                                self.send_header("X-Audio-Duration", str(head["duration"]))
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                            self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
+                            self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges, X-Audio-Duration")
+                            self.end_headers()
+                            self.wfile.write(chunk)
+                            return
+
+        if not is_soundcloud_id(video_id) and _YOUTUBE_USE_HLS_UNTIL > time.time():
+            if self._stream_youtube_hls_ffmpeg(video_id, cached.get("duration", 0) if cached else 0):
+                return
 
         for attempt in range(2):
             force_refresh = (attempt > 0)
@@ -1154,12 +1639,12 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                     continue
                 self.send_error(404, "Audio not found or unavailable")
                 return
-            
+
             url = info["url"]
             duration = info.get("duration", 0)
             ext = info.get("ext", "m4a")
             ct_fallback = "audio/mp4" if ext == "m4a" else "audio/webm"
-            
+
             req_headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
                 "Accept": "*/*",
@@ -1169,55 +1654,95 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                 req_headers.update(info["http_headers"])
             if range_hdr:
                 req_headers["Range"] = range_hdr
-            
-            try:
-                req = urllib.request.Request(url, headers=req_headers)
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    self.send_response(resp.status)
-                    ct = resp.headers.get("Content-Type", ct_fallback)
-                    self.send_header("Content-Type", ct)
-                    self.send_header("Accept-Ranges", "bytes")
-                    if resp.headers.get("Content-Range"):
-                        self.send_header("Content-Range", resp.headers.get("Content-Range"))
-                    if resp.headers.get("Content-Length"):
-                        self.send_header("Content-Length", resp.headers.get("Content-Length"))
-                    if duration:
-                        self.send_header("X-Audio-Duration", str(duration))
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
-                    self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges, X-Audio-Duration")
-                    self.end_headers()
 
-                    while True:
-                        chunk = resp.read(131072)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
+            resp = None
+            try:
+                resp = _CDN_POOL.request("GET", url, headers=req_headers, preload_content=False)
+                if resp.status in (403, 410):
+                    code = resp.status
+                    resp.drain_conn()
+                    resp.release_conn()
+                    resp = None
+                    if attempt == 0:
+                        log.debug(f"stream: HTTP {code} para {video_id}. Renovando URL direta do YouTube...")
+                        AUDIO_CACHE.pop(video_id, None)
+                        continue
+                    elif not is_soundcloud_id(video_id):
+                        _YOUTUBE_USE_HLS_UNTIL = time.time() + _YOUTUBE_HLS_MODE_TTL
+                        log.debug(f"stream: HTTP {code} persistente para {video_id}. Usando fallback HLS (m3u8 + ffmpeg) por {_YOUTUBE_HLS_MODE_TTL}s...")
+                        if self._stream_youtube_hls_ffmpeg(video_id, duration):
+                            return
+                        self.send_error(code, f"YouTube CDN Error: {code}")
+                        return
+                    else:
+                        self.send_error(code, f"YouTube CDN Error: {code}")
+                        return
+                elif resp.status >= 400:
+                    code = resp.status
+                    resp.drain_conn()
+                    resp.release_conn()
+                    resp = None
+                    log.warning(f"stream: HTTPError {code} ao reproduzir {video_id}")
+                    self.send_error(code, f"YouTube CDN Error: {code}")
                     return
-            except urllib.error.HTTPError as he:
-                if he.code in (403, 410) and attempt == 0:
-                    print(f"[Stream] HTTP {he.code} (link expirado) para {video_id}. Renovando URL direta do YouTube...")
-                    AUDIO_CACHE.pop(video_id, None)
-                    continue
+
+                self.send_response(resp.status)
+                ct = resp.headers.get("Content-Type", ct_fallback)
+                self.send_header("Content-Type", ct)
+                self.send_header("Accept-Ranges", "bytes")
+                if resp.headers.get("Content-Range"):
+                    self.send_header("Content-Range", resp.headers.get("Content-Range"))
+                if resp.headers.get("Content-Length"):
+                    self.send_header("Content-Length", resp.headers.get("Content-Length"))
                 else:
-                    print(f"[Stream] HTTPError {he.code} ao reproduzir {video_id}: {he}")
+                    # sem tamanho o corpo so termina quando a conexao fecha
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                if duration:
+                    self.send_header("X-Audio-Duration", str(duration))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
+                self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges, X-Audio-Duration")
+                self.end_headers()
+
+                for chunk in resp.stream(_STREAM_CHUNK_SIZE, decode_content=False):
+                    if not chunk:
+                        continue
+                    self.wfile.write(chunk)
+                return
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError, OSError) as e:
+                self.close_connection = True
+                if isinstance(e, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError)) or getattr(e, "winerror", None) in (10053, 10054):
+                    return  # o player fechou a conexao (pulou faixa, seek): normal
+                log.warning("stream: falha de rede em %s: %s", video_id, e)
+                if not self._responded:
                     try:
-                        self.send_error(he.code, f"YouTube CDN Error: {he.code}")
+                        self.send_error(502, "Upstream audio unavailable")
                     except Exception:
                         pass
-                    return
-            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError, OSError) as e:
-                if isinstance(e, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError)) or getattr(e, "winerror", None) in (10053, 10054):
-                    return
+                return
+            except urllib3.exceptions.HTTPError as e:
+                self.close_connection = True
+                log.warning("stream: falha urllib3 em %s: %s", video_id, e)
+                if not self._responded:
+                    try:
+                        self.send_error(502, "Upstream audio unavailable")
+                    except Exception:
+                        pass
                 return
             except Exception as e:
-                print(f"[Stream] Erro no stream de {video_id}: {e}")
-                try:
-                    self.send_error(500, str(e))
-                except Exception:
-                    pass
+                log.error(f"stream: erro no stream de {video_id}: {e}")
+                self.close_connection = True
+                if not self._responded:
+                    try:
+                        self.send_error(500, "Stream error")
+                    except Exception:
+                        pass
                 return
+            finally:
+                if resp is not None:
+                    resp.release_conn()
 
     def do_POST(self):
         try:
@@ -1227,7 +1752,60 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 data = json.loads(post_body.decode("utf-8"))
             except Exception:
-                data = {}
+                self.send_json({"error": "Invalid JSON body"}, status=400)
+                return
+            if not isinstance(data, dict):
+                # [] / "x" / 1 são JSON válido, mas todos os handlers fazem data.get(...)
+                self.send_json({"error": "JSON body must be an object"}, status=400)
+                return
+
+            if self.path == "/api/remote/role":
+                client_id = data.get("clientId")
+                role = data.get("role")
+                if not client_id or role not in ("player", "remote"):
+                    self.send_json({"error": "clientId and valid role required"}, status=400)
+                    return
+                with REMOTE_LOCK:
+                    if role == "player":
+                        REMOTE_STATE["activePlayerId"] = client_id
+                    elif REMOTE_STATE.get("activePlayerId") == client_id:
+                        REMOTE_STATE["activePlayerId"] = None
+                    REMOTE_STATE["updatedAt"] = time.time()
+                    active_id = REMOTE_STATE["activePlayerId"]
+                self.send_json({"success": True, "activePlayerId": active_id})
+                return
+
+            if self.path == "/api/remote/state":
+                with REMOTE_LOCK:
+                    for key in ("track", "isPlaying", "currentTime", "duration", "volume"):
+                        if key in data:
+                            REMOTE_STATE[key] = data[key]
+                    REMOTE_STATE["updatedAt"] = time.time()
+                self.send_json({"success": True})
+                return
+
+            if self.path == "/api/remote/command":
+                action = data.get("action")
+                if not action or not isinstance(action, str):
+                    self.send_json({"error": "action required"}, status=400)
+                    return
+                payload = data.get("payload")
+                if not isinstance(payload, dict):
+                    payload = {}
+                with REMOTE_LOCK:
+                    global REMOTE_CMD_SEQ
+                    REMOTE_CMD_SEQ += 1
+                    cmd = {
+                        "id": REMOTE_CMD_SEQ,
+                        "action": action,
+                        "payload": payload,
+                        "ts": time.time(),
+                    }
+                    REMOTE_COMMANDS.append(cmd)
+                    if len(REMOTE_COMMANDS) > 50:
+                        del REMOTE_COMMANDS[:-50]
+                self.send_json({"success": True, "id": cmd["id"]})
+                return
 
             if self.path == "/api/audio/prewarm":
                 video_ids = data.get("video_ids", [])
@@ -1246,41 +1824,45 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_json({"error": "video_id and title required"}, status=400)
                     return
 
-                queue = load_queue()
-                if not any(item.get("video_id") == video_id for item in queue):
-                    queue.append({
-                        "video_id": video_id,
-                        "title": title,
-                        "artist": artist,
-                        "category": category
-                    })
-                    save_queue(queue)
+                with queue_lock():
+                    queue = load_queue(strict=True)
+                    if not any(item.get("video_id") == video_id for item in queue):
+                        queue.append({
+                            "video_id": video_id,
+                            "title": title,
+                            "artist": artist,
+                            "category": category
+                        })
+                        save_queue(queue)
 
                 self.send_json({"success": True, "count": len(queue), "queue": queue})
                 return
 
             if self.path == "/api/queue/remove":
                 video_id = data.get("video_id")
-                queue = load_queue()
-                queue = [item for item in queue if item.get("video_id") != video_id]
-                save_queue(queue)
+                with queue_lock():
+                    queue = load_queue(strict=True)
+                    queue = [item for item in queue if item.get("video_id") != video_id]
+                    save_queue(queue)
                 self.send_json({"success": True, "count": len(queue), "queue": queue})
                 return
 
             if self.path == "/api/queue/clear":
-                save_queue([])
+                with queue_lock():
+                    save_queue([])
                 self.send_json({"success": True, "count": 0, "queue": []})
                 return
 
             if self.path == "/api/queue/reorder":
                 video_ids = data.get("video_ids", [])
-                queue = load_queue()
-                by_id = {item.get("video_id"): item for item in queue}
-                reordered = [by_id[vid] for vid in video_ids if vid in by_id]
-                # Mantém no fim qualquer item que não veio na lista nova (nunca perde música por divergência)
-                seen = {item.get("video_id") for item in reordered}
-                reordered.extend(item for item in queue if item.get("video_id") not in seen)
-                save_queue(reordered)
+                with queue_lock():
+                    queue = load_queue(strict=True)
+                    by_id = {item.get("video_id"): item for item in queue}
+                    reordered = [by_id[vid] for vid in video_ids if vid in by_id]
+                    # Mantém no fim qualquer item que não veio na lista nova (nunca perde música por divergência)
+                    seen = {item.get("video_id") for item in reordered}
+                    reordered.extend(item for item in queue if item.get("video_id") not in seen)
+                    save_queue(reordered)
                 self.send_json({"success": True, "count": len(reordered), "queue": reordered})
                 return
 
@@ -1339,11 +1921,12 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                 if not video_id:
                     self.send_json({"error": "video_id required"}, status=400)
                     return
-                stats = load_track_stats()
-                entry = stats.setdefault(video_id, {"plays": 0, "skips": 0, "last_played": None})
-                entry["plays"] = entry.get("plays", 0) + 1
-                entry["last_played"] = time.time()
-                save_track_stats(stats)
+                with _FILE_LOCK:
+                    stats = load_track_stats(strict=True)
+                    entry = stats.setdefault(video_id, {"plays": 0, "skips": 0, "last_played": None})
+                    entry["plays"] = entry.get("plays", 0) + 1
+                    entry["last_played"] = time.time()
+                    save_track_stats(stats)
                 self.send_json({"success": True})
                 return
 
@@ -1352,10 +1935,11 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                 if not video_id:
                     self.send_json({"error": "video_id required"}, status=400)
                     return
-                stats = load_track_stats()
-                entry = stats.setdefault(video_id, {"plays": 0, "skips": 0, "last_played": None})
-                entry["skips"] = entry.get("skips", 0) + 1
-                save_track_stats(stats)
+                with _FILE_LOCK:
+                    stats = load_track_stats(strict=True)
+                    entry = stats.setdefault(video_id, {"plays": 0, "skips": 0, "last_played": None})
+                    entry["skips"] = entry.get("skips", 0) + 1
+                    save_track_stats(stats)
                 self.send_json({"success": True})
                 return
 
@@ -1364,55 +1948,46 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                 if not track or not track.get("video_id"):
                     self.send_json({"error": "track required"}, status=400)
                     return
-                history_file = HISTORY_FILE
-                history = []
-                if history_file.exists():
-                    try:
-                        with open(history_file, "r", encoding="utf-8") as f:
-                            history = json.load(f)
-                    except Exception:
-                        history = []
-                if not history or history[0].get("video_id") != track.get("video_id"):
-                    cat = track.get("category")
-                    if not cat or cat == "Personalizada" or cat not in OFFICIAL_CATEGORIES:
-                        track["category"] = resolve_official_category(track.get("title", ""), track.get("artist", ""))
-                    history.insert(0, track)
-                    history = history[:200]
-                    try:
-                        with open(history_file, "w", encoding="utf-8") as f:
-                            json.dump(history, f, ensure_ascii=False, indent=2)
-                    except Exception as e:
-                        print("Erro ao salvar playback_history.json:", e)
+                with _FILE_LOCK:
+                    history = load_history(strict=True)
+                    if not history or history[0].get("video_id") != track.get("video_id"):
+                        cat = track.get("category")
+                        if not cat or cat == "Personalizada" or cat not in OFFICIAL_CATEGORIES:
+                            track["category"] = resolve_official_category(track.get("title", ""), track.get("artist", ""))
+                        history.insert(0, track)
+                        history = history[:200]
+                        try:
+                            save_history(history)
+                        except Exception as e:
+                            log.error("Erro ao salvar playback_history.json: %s", e)
+                            self.send_json({"error": "could not save history"}, status=500)
+                            return
                 self.send_json({"status": "ok", "count": len(history)})
                 return
 
             if self.path == "/api/history/clear":
-                history_file = HISTORY_FILE
-                try:
-                    with open(history_file, "w", encoding="utf-8") as f:
-                        json.dump([], f, ensure_ascii=False, indent=2)
-                except Exception as e:
-                    print("Erro ao limpar playback_history.json:", e)
+                with _FILE_LOCK:
+                    try:
+                        save_history([])
+                    except Exception as e:
+                        log.error("Erro ao limpar playback_history.json: %s", e)
+                        self.send_json({"error": "could not clear history"}, status=500)
+                        return
                 self.send_json({"status": "cleared", "count": 0})
                 return
 
             if self.path == "/api/history/remove":
                 video_id = data.get("video_id")
-                history_file = HISTORY_FILE
-                history = []
-                if history_file.exists():
+                with _FILE_LOCK:
+                    history = load_history(strict=True)
+                    initial_len = len(history)
+                    history = [t for t in history if t.get("video_id") != video_id]
                     try:
-                        with open(history_file, "r", encoding="utf-8") as f:
-                            history = json.load(f)
-                    except Exception:
-                        history = []
-                initial_len = len(history)
-                history = [t for t in history if t.get("video_id") != video_id]
-                try:
-                    with open(history_file, "w", encoding="utf-8") as f:
-                        json.dump(history, f, ensure_ascii=False, indent=2)
-                except Exception as e:
-                    print("Erro ao salvar playback_history.json na remoção:", e)
+                        save_history(history)
+                    except Exception as e:
+                        log.error("Erro ao salvar playback_history.json na remoção: %s", e)
+                        self.send_json({"error": "could not save history"}, status=500)
+                        return
                 self.send_json({"status": "ok", "removed": initial_len - len(history), "count": len(history)})
                 return
 
@@ -1430,31 +2005,20 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_json({"error": "video_id and title required"}, status=400)
                     return
 
-                lib = []
-                if LIBRARY_FILE.exists():
-                    try:
-                        with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                            lib = json.load(f)
-                    except Exception:
-                        lib = []
-
-                if not any(t.get("video_id") == video_id for t in lib):
-                    new_item = {
-                        "title": title,
-                        "artist": artist,
-                        "category": category,
-                        "video_id": video_id,
-                        "source": source,
-                        "bpm": bpm
-                    }
-                    lib.insert(0, new_item)
-                    try:
-                        with open(LIBRARY_FILE, "w", encoding="utf-8") as f:
-                            json.dump(lib, f, ensure_ascii=False, indent=2)
-                        import build_full_player
-                        build_full_player.rebuild_player_html()
-                    except Exception as err:
-                        print("Erro ao salvar complete_library.json:", err)
+                with _FILE_LOCK:
+                    lib = load_library(strict=True)
+                    if not any(t.get("video_id") == video_id for t in lib):
+                        new_item = {
+                            "title": title,
+                            "artist": artist,
+                            "category": category,
+                            "video_id": video_id,
+                            "source": source,
+                            "bpm": bpm
+                        }
+                        lib.insert(0, new_item)
+                        save_library(lib)  # falha aqui vira 500: o cliente precisa saber que não salvou
+                        _FILE_LOCK.after_release(rebuild_player, "Erro ao recompilar player.html")  # fora da trava
 
                 seen = load_seen_ids()
                 seen.add(video_id)
@@ -1476,26 +2040,15 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_json({"error": "video_id required"}, status=400)
                     return
 
-                lib = []
-                if LIBRARY_FILE.exists():
-                    try:
-                        with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                            lib = json.load(f)
-                    except Exception:
-                        lib = []
+                with _FILE_LOCK:
+                    lib = load_library(strict=True)
+                    initial_len = len(lib)
+                    # Remove incondicionalmente por video_id para garantir que nunca falhe por divergência de categoria
+                    lib = [t for t in lib if t.get("video_id") != video_id]
+                    removed_count = initial_len - len(lib)
 
-                initial_len = len(lib)
-                # Remove incondicionalmente por video_id para garantir que nunca falhe por divergência de categoria
-                lib = [t for t in lib if t.get("video_id") != video_id]
-                removed_count = initial_len - len(lib)
-
-                try:
-                    with open(LIBRARY_FILE, "w", encoding="utf-8") as f:
-                        json.dump(lib, f, ensure_ascii=False, indent=2)
-                    import build_full_player
-                    build_full_player.rebuild_player_html()
-                except Exception as err:
-                    print("Erro ao salvar complete_library.json na remoção:", err)
+                    save_library(lib)  # falha aqui vira 500: o cliente precisa saber que não salvou
+                    _FILE_LOCK.after_release(rebuild_player, "Erro ao recompilar player.html na remoção")  # fora da trava
 
                 self.send_json({
                     "success": True,
@@ -1513,39 +2066,28 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_json({"error": "video_id and new_category required"}, status=400)
                     return
 
-                lib = []
-                if LIBRARY_FILE.exists():
-                    try:
-                        with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                            lib = json.load(f)
-                    except Exception:
-                        lib = []
-
-                moved = False
-                # 1. Tenta correspondência exata ou por old_category
-                for t in lib:
-                    if t.get("video_id") == video_id:
-                        if not old_category or str(t.get("category")).strip() == str(old_category).strip():
-                            t["category"] = new_category
-                            moved = True
-                            break
-
-                # 2. Fallback: encontra qualquer entrada com video_id e atualiza a categoria
-                if not moved:
+                with _FILE_LOCK:
+                    lib = load_library(strict=True)
+                    moved = False
+                    # 1. Tenta correspondência exata ou por old_category
                     for t in lib:
                         if t.get("video_id") == video_id:
-                            t["category"] = new_category
-                            moved = True
-                            break
+                            if not old_category or str(t.get("category")).strip() == str(old_category).strip():
+                                t["category"] = new_category
+                                moved = True
+                                break
 
-                if moved:
-                    try:
-                        with open(LIBRARY_FILE, "w", encoding="utf-8") as f:
-                            json.dump(lib, f, ensure_ascii=False, indent=2)
-                        import build_full_player
-                        build_full_player.rebuild_player_html()
-                    except Exception as err:
-                        print("Erro ao salvar complete_library.json na mudança de categoria:", err)
+                    # 2. Fallback: encontra qualquer entrada com video_id e atualiza a categoria
+                    if not moved:
+                        for t in lib:
+                            if t.get("video_id") == video_id:
+                                t["category"] = new_category
+                                moved = True
+                                break
+
+                    if moved:
+                        save_library(lib)  # falha aqui vira 500: o cliente precisa saber que não salvou
+                        _FILE_LOCK.after_release(rebuild_player, "Erro ao recompilar player.html na mudança de categoria")  # fora da trava
 
                 self.send_json({
                     "success": moved,
@@ -1562,35 +2104,24 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_json({"error": "category and video_ids required"}, status=400)
                     return
 
-                lib = []
-                if LIBRARY_FILE.exists():
-                    try:
-                        with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-                            lib = json.load(f)
-                    except Exception:
-                        lib = []
+                with _FILE_LOCK:
+                    lib = load_library(strict=True)
+                    # Índices que a categoria ocupa no array plano, na ordem atual - reordenar só
+                    # troca o CONTEÚDO desses mesmos índices, nunca move faixas de outra categoria.
+                    cat_indexes = [i for i, t in enumerate(lib) if t.get("category") == category]
+                    cat_tracks = [lib[i] for i in cat_indexes]
+                    by_id = {t.get("video_id"): t for t in cat_tracks}
 
-                # Índices que a categoria ocupa no array plano, na ordem atual - reordenar só
-                # troca o CONTEÚDO desses mesmos índices, nunca move faixas de outra categoria.
-                cat_indexes = [i for i, t in enumerate(lib) if t.get("category") == category]
-                cat_tracks = [lib[i] for i in cat_indexes]
-                by_id = {t.get("video_id"): t for t in cat_tracks}
+                    new_order = [by_id[vid] for vid in video_ids if vid in by_id]
+                    seen = {t.get("video_id") for t in new_order}
+                    # Mantém no fim qualquer faixa da categoria que não veio na lista nova
+                    new_order.extend(t for t in cat_tracks if t.get("video_id") not in seen)
 
-                new_order = [by_id[vid] for vid in video_ids if vid in by_id]
-                seen = {t.get("video_id") for t in new_order}
-                # Mantém no fim qualquer faixa da categoria que não veio na lista nova
-                new_order.extend(t for t in cat_tracks if t.get("video_id") not in seen)
+                    for idx, track in zip(cat_indexes, new_order):
+                        lib[idx] = track
 
-                for idx, track in zip(cat_indexes, new_order):
-                    lib[idx] = track
-
-                try:
-                    with open(LIBRARY_FILE, "w", encoding="utf-8") as f:
-                        json.dump(lib, f, ensure_ascii=False, indent=2)
-                    import build_full_player
-                    build_full_player.rebuild_player_html()
-                except Exception as err:
-                    print("Erro ao salvar complete_library.json na reordenação:", err)
+                    save_library(lib)  # falha aqui vira 500: o cliente precisa saber que não salvou
+                    _FILE_LOCK.after_release(rebuild_player, "Erro ao recompilar player.html na reordenação")  # fora da trava
 
                 self.send_json({"success": True, "category": category, "count": len(new_order)})
                 return
@@ -1599,9 +2130,10 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
                 def run_sync_bg():
                     try:
                         import subprocess
-                        subprocess.run(["python", "sync_pending_queue.py"], capture_output=True, text=True)
+                        # timeout: se o sync travar (rede/OAuth), a thread não fica presa pra sempre
+                        subprocess.run([sys.executable, "sync_pending_queue.py"], capture_output=True, text=True, timeout=900)
                     except Exception as e:
-                        print("Erro no background sync:", e)
+                        log.error("Erro no background sync: %s", e)
 
                 threading.Thread(target=run_sync_bg, daemon=True).start()
                 queue = load_queue()
@@ -1620,25 +2152,25 @@ class MusicServerHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"error": "Not found"}, status=404)
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError, OSError) as e:
             if isinstance(e, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError)) or getattr(e, "winerror", None) in (10053, 10054):
+                self.close_connection = True
                 return
-            import traceback
-            traceback.print_exc()
-            try:
-                self.send_json({"error": str(e)}, status=500)
-            except Exception:
-                pass
+            self.fail(e)
         except Exception as err:
-            import traceback
-            traceback.print_exc()
-            try:
-                self.send_json({"error": str(err)}, status=500)
-            except Exception:
-                pass
+            self.fail(err)
 
 
 class ThreadingMusicServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return sock, addr
 
     def handle_error(self, request, client_address):
         exc_type, exc_val, exc_tb = sys.exc_info()
@@ -1652,8 +2184,19 @@ class ThreadingMusicServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def run_server():
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    # Força yt-dlp a carregar seus plugins (PO Token providers etc.) aqui, numa
+    # única thread, antes do ThreadingMixIn começar a atender requisições. Sem
+    # isso, duas requisições simultâneas no primeiro load de página disparam a
+    # inicialização lazy do registro de plugins em paralelo e colidem
+    # ("PoTokenProvider BgUtilHTTP already registered").
+    yt_dlp.YoutubeDL()
     with ThreadingMusicServer(("", PORT), MusicServerHandler) as httpd:
-        print(f"Servidor rodando em http://localhost:{PORT}")
+        log.info("servidor no ar em http://localhost:%s (LOG_LEVEL=%s)", PORT, logging.getLevelName(log.getEffectiveLevel()))
         httpd.serve_forever()
 
 

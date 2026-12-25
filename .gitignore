@@ -30,3 +30,10 @@ test_init.txt
 
 
 *.log
+out/
+
+
+# Escrita atomica e trava entre processos (json_store.py)
+*.json.tmp
+*.json.lock
+pending_queue.synced.json

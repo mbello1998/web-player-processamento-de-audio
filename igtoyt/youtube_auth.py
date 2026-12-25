@@ -44,9 +44,12 @@ def get_youtube_client(
     if creds and creds.expired and creds.refresh_token:
         from google.auth.transport.requests import Request
 
-        creds.refresh(Request())
-        _save_credentials(creds, token_path)
-        return api_builder(creds)
+        try:
+            creds.refresh(Request())
+            _save_credentials(creds, token_path)
+            return api_builder(creds)
+        except Exception:
+            pass
 
     creds = flow_runner(client_secret_path)
     _save_credentials(creds, token_path)

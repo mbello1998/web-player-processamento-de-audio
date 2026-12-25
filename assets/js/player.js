@@ -229,6 +229,10 @@ const DEFAULT_COVER_SVG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/20
         let searchDebounceTimer = null;
         let trackDurations = {};
         let prewarmedUpcomingId = "";
+        let currentTransitionId = 0;
+        let monitorSilenceTicks = 0;
+        let monitorIntroCheckedId = "";
+        let monitorIntroSkipCount = 0;
 
         // Cache de sugestões por gênero e por rádio de música
         let suggestionsByGenre = {};
@@ -1870,6 +1874,14 @@ function updateUpcomingTrackUI() {
                 }
             }
             if (nowPlayingTrack && typeof updateDjIdealHelper === "function") updateDjIdealHelper(nowPlayingTrack);
+            if (upcoming && upcoming.video_id && upcoming.video_id !== prewarmedUpcomingId && (!nowPlayingTrack || upcoming.video_id !== nowPlayingTrack.video_id)) {
+                prewarmedUpcomingId = upcoming.video_id;
+                fetch("/api/audio/prewarm", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ video_ids: [upcoming.video_id] })
+                }).catch(() => {});
+            }
         }
 
         // Inicializar Abas da Biblioteca
@@ -1894,7 +1906,9 @@ function updateUpcomingTrackUI() {
                 total += (DATA[cat] || []).length;
             });
             const navText = document.getElementById("navLibraryText");
-            if (navText) navText.innerHTML = `${window.uiIcon("queue")} Minha Biblioteca (${total})`;
+            if (navText) navText.innerHTML = `${window.uiIcon("queue")} Minha Biblioteca`;
+            const libBadge = document.getElementById("libraryBadgeCount");
+            if (libBadge) libBadge.textContent = String(total);
             initTabs();
         }
 
@@ -2246,7 +2260,7 @@ function updateUpcomingTrackUI() {
             const pill = document.getElementById("spotifyBadgePill");
             if (pill && window.SPOTIFY_PLAYLISTS) {
                 const count = Object.keys(window.SPOTIFY_PLAYLISTS).length;
-                pill.textContent = `${count} Playlists`;
+                pill.textContent = String(count);
                 const allChip = document.getElementById("spChip_all");
                 if (allChip) allChip.textContent = `Todas (${count})`;
             }
@@ -4670,20 +4684,30 @@ function triggerCrossfade(nextTrack) {
             const incomingTrack = nextTrack;
             const durationMs = (crossfadeSeconds || 4) * 1000;
             const startSec = (djPlayMode === "drop") ? getTrackDropStartTime(nextTrack) : getTrackIntroSkip(nextTrack);
+            const myTransitionId = ++currentTransitionId;
+            let beatmatchHandled = false;
 
             isTransitioning = true;
             hasFadedCurrentTrack = true;
+            monitorSilenceTicks = 0;
             hideToast();
 
             if (transitionWatchdogTimer) clearTimeout(transitionWatchdogTimer);
             transitionWatchdogTimer = setTimeout(() => {
-                if (isTransitioning) {
+                if (isTransitioning && myTransitionId === currentTransitionId) {
                     console.warn("Transição excedeu tempo limite: acionando finalização segura.");
                     if (crossfadeTimer) { clearInterval(crossfadeTimer); crossfadeTimer = null; }
+                    beatmatchHandled = true;
                     hideDjClubHud();
                     activeDeck = (activeDeck === "A") ? "B" : "A";
+                    const newAudio = getActiveAudioDeck();
+                    if (newAudio) {
+                        newAudio.preservesPitch = true;
+                        newAudio.playbackRate = currentPlaybackSpeed;
+                    }
                     nowPlayingTrack = incomingTrack;
                     updateTrackInfoUI(incomingTrack);
+                    updateLiveBpmPanel();
                     hideCrossfadeIndicator();
                     isTransitioning = false;
                     hasFadedCurrentTrack = false;
@@ -4787,14 +4811,20 @@ function triggerCrossfade(nextTrack) {
                 if (toAudio) {
                     const toDeckName = activeDeck === "A" ? "B" : "A";
                     loadAudioSourceForDeck(toAudio, toDeckName, nextTrack, true).then(() => {
+                        const targetRate = (myTransitionId === currentTransitionId && isTransitioning && !beatmatchHandled)
+                            ? beatmatchRate
+                            : currentPlaybackSpeed;
                         toAudio.currentTime = startSec;
-                        toAudio.playbackRate = beatmatchRate;
+                        toAudio.playbackRate = targetRate;
                         toAudio.preservesPitch = true;
                         toAudio.play().then(() => {
                             if (startSec > 0 && Math.abs(toAudio.currentTime - startSec) > 0.6) {
                                 toAudio.currentTime = startSec;
                             }
-                            toAudio.playbackRate = beatmatchRate;
+                            const finalRate = (myTransitionId === currentTransitionId && isTransitioning && !beatmatchHandled)
+                                ? beatmatchRate
+                                : currentPlaybackSpeed;
+                            toAudio.playbackRate = finalRate;
                             toAudio.preservesPitch = true;
                         }).catch(() => {});
                     }).catch(err => {
@@ -4868,13 +4898,19 @@ function triggerCrossfade(nextTrack) {
                         nowPlayingTrack = incomingTrack;
                         updateTrackInfoUI(incomingTrack);
 
+                        // Marca antes de iniciar a rampa para que nenhum .then tardio volte playbackRate para beatmatchRate
+                        beatmatchHandled = true;
                         // Se houve beatmatch automático temporário ou pitch ajustado, rampa suavemente de volta ao BPM original com atualização visual em tempo real!
-                        if (toAudio && Math.abs(beatmatchRate - currentPlaybackSpeed) > 0.015) {
+                        if (toAudio && !toAudio.paused && Math.abs(beatmatchRate - currentPlaybackSpeed) > 0.015) {
                             rampBpmToOriginal(toAudio, beatmatchRate, currentPlaybackSpeed, incBpm, 4000);
-                        } else if (currentPitchAdjustment !== 0 && toAudio) {
+                        } else if (currentPitchAdjustment !== 0 && toAudio && !toAudio.paused) {
                             const curEff = currentPlaybackSpeed * (1.0 + currentPitchAdjustment / 100);
                             rampBpmToOriginal(toAudio, curEff, currentPlaybackSpeed, incBpm, 3500);
                         } else {
+                            if (toAudio) {
+                                toAudio.preservesPitch = true;
+                                toAudio.playbackRate = currentPlaybackSpeed;
+                            }
                             updateLiveBpmPanel();
                         }
                         hideCrossfadeIndicator();
@@ -5361,6 +5397,7 @@ function triggerCrossfade(nextTrack) {
             isSeekingActive = false;
             hasFadedCurrentTrack = false;
             consecutiveSilenceCount = 0;
+            monitorSilenceTicks = 0;
             consecutiveLowEnergyCount = 0;
             consecutivePredictedDropCount = 0;
             dropEnergyHistory = [];
@@ -7622,17 +7659,33 @@ function triggerCrossfade(nextTrack) {
             }
         }
 
-        // Monitor de tempo para crossfade antecipado & atualização da seek bar
+        function measureRealAudioEnergy() {
+            if (engineMode !== "audio" || !analyserNode) return null;
+            const freqData = new Uint8Array(analyserNode.frequencyBinCount);
+            analyserNode.getByteFrequencyData(freqData);
+            let bassSum = 0;
+            for (let i = 0; i < 4; i++) bassSum += freqData[i];
+            const bassAvg = bassSum / 4;
+            let midSum = 0;
+            for (let i = 6; i < 20; i++) midSum += freqData[i];
+            const midAvg = midSum / 14;
+            return Math.min(100, Math.round((bassAvg / 255 * 0.65 + midAvg / 255 * 0.35) * 100));
+        }
+
+        // Monitor de tempo para crossfade antecipado, eliminador universal de silêncio & atualização da seek bar
         function startTimeMonitor() {
             if (timeMonitorInterval) clearInterval(timeMonitorInterval);
+            monitorSilenceTicks = 0;
+            monitorIntroSkipCount = 0;
             timeMonitorInterval = setInterval(() => {
-                if (isTransitioning) return;
+                if (isTransitioning || isJumpingMix) return;
 
                 let curr = 0;
                 let dur = 0;
+                let curAudio = null;
 
                 if (engineMode === "audio") {
-                    const curAudio = getActiveAudioDeck();
+                    curAudio = getActiveAudioDeck();
                     if (curAudio && !curAudio.paused) {
                         curr = curAudio.currentTime || 0;
                         dur = curAudio.duration || 0;
@@ -7648,6 +7701,47 @@ function triggerCrossfade(nextTrack) {
                 }
 
                 updateProgressUI(curr, dur);
+
+                // Eliminador universal de silêncio (funciona em todos os modos DJ quando Audio HD está tocando)
+                const isBufferingOrSeek = isSeekingActive || (Date.now() - lastSeekTimestamp < 2500) || (curAudio && (curAudio.seeking || curAudio.paused));
+                if (smartSilenceMode !== "off" && engineMode === "audio" && curAudio && !isBufferingOrSeek) {
+                    const realEnergy = measureRealAudioEnergy();
+                    const trackId = nowPlayingTrack ? nowPlayingTrack.video_id : "";
+
+                    if (realEnergy !== null) {
+                        // 1) Intro silence skip automático (modo auto, fora do drop mode que já pula pra ~22s)
+                        if (smartSilenceMode === "auto" && djPlayMode !== "drop" && trackId && monitorIntroCheckedId !== trackId && curr >= 0.05 && curr < 6.0) {
+                            if (realEnergy <= 8 && monitorIntroSkipCount < 5 && (dur <= 0 || curr + 1.2 < dur)) {
+                                monitorIntroSkipCount++;
+                                curAudio.currentTime = curr + 1.0;
+                            } else {
+                                monitorIntroCheckedId = trackId;
+                                monitorIntroSkipCount = 0;
+                                recordTrackSilence(trackId, curr, curr < 0.8);
+                            }
+                        }
+
+                        // 2) Outro / pre-silence skip: pula antes do silêncio final (últimos 20s ou silêncio prolongado após 15s)
+                        const remainingForSilence = (dur > 0 && isFinite(dur)) ? (dur - curr) : 999;
+                        if (isAutoPlayEnabled && !hasFadedCurrentTrack && curr >= 15 && remainingForSilence <= 20) {
+                            if (realEnergy <= 10) {
+                                monitorSilenceTicks++;
+                                if (monitorSilenceTicks >= 2) {
+                                    monitorSilenceTicks = 0;
+                                    hasFadedCurrentTrack = true;
+                                    autoAdvanceWithFade();
+                                    return;
+                                }
+                            } else {
+                                monitorSilenceTicks = 0;
+                            }
+                        } else {
+                            monitorSilenceTicks = 0;
+                        }
+                    }
+                } else {
+                    monitorSilenceTicks = 0;
+                }
 
                 if (dur >= 25 && curr >= 12 && crossfadeSeconds > 0) {
                     const remaining = dur - curr;
@@ -12133,3 +12227,225 @@ window.closeStemsModal = closeStemsModal;
 window.setStemGenreProfile = setStemGenreProfile;
 window.detectStemGenreKey = detectStemGenreKey;
 window.GENRE_STEM_PROFILES = GENRE_STEM_PROFILES;
+
+
+// ==================== REMOTE CONTROL (SPOTIFY CONNECT STYLE) ====================
+(function () {
+    const REMOTE_MODE_KEY = "drophunter_remote_mode";
+    const CLIENT_ID_KEY = "drophunter_client_id";
+    let clientId = localStorage.getItem(CLIENT_ID_KEY);
+    if (!clientId) {
+        clientId = "dev_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36);
+        localStorage.setItem(CLIENT_ID_KEY, clientId);
+    }
+    let remoteMode = localStorage.getItem(REMOTE_MODE_KEY) === "remote" ? "remote" : "player";
+    let lastRemoteCmdSeq = 0;
+    let isRemoteSyncBusy = false;
+
+    function formatRemoteTime(sec) {
+        const s = Math.max(0, Math.floor(Number(sec) || 0));
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return `${m}:${r < 10 ? "0" : ""}${r}`;
+    }
+
+    function updateRemoteModeButton() {
+        const btn = document.getElementById("barRemoteModeBtn");
+        if (!btn) return;
+        if (remoteMode === "remote") {
+            btn.classList.add("active");
+            btn.textContent = "Controlando PC";
+        } else {
+            btn.classList.remove("active");
+            btn.textContent = "Tocar aqui";
+        }
+    }
+
+    function sendRemoteCommand(action, payload) {
+        return fetch("/api/remote/command", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: action, payload: payload || {} })
+        }).catch(() => {});
+    }
+
+    const origTogglePlayPause = typeof togglePlayPause === "function" ? togglePlayPause : null;
+    const origManualTransition = typeof manualTransition === "function" ? manualTransition : null;
+    const origSeekToPercentage = typeof seekToPercentage === "function" ? seekToPercentage : null;
+    const origTriggerTrackPlayback = typeof triggerTrackPlayback === "function" ? triggerTrackPlayback : null;
+
+    if (origTogglePlayPause) {
+        togglePlayPause = function () {
+            if (remoteMode === "remote") {
+                sendRemoteCommand("toggle");
+                return;
+            }
+            return origTogglePlayPause.apply(this, arguments);
+        };
+        window.togglePlayPause = togglePlayPause;
+    }
+
+    if (origManualTransition) {
+        manualTransition = function (dir) {
+            if (remoteMode === "remote") {
+                sendRemoteCommand(dir === "prev" ? "prev" : "next");
+                return;
+            }
+            return origManualTransition.apply(this, arguments);
+        };
+        window.manualTransition = manualTransition;
+    }
+
+    if (origSeekToPercentage) {
+        seekToPercentage = function (pct) {
+            if (remoteMode === "remote") {
+                sendRemoteCommand("seek", { pct: pct });
+                return;
+            }
+            return origSeekToPercentage.apply(this, arguments);
+        };
+        window.seekToPercentage = seekToPercentage;
+    }
+
+    if (origTriggerTrackPlayback) {
+        triggerTrackPlayback = function (track) {
+            if (remoteMode === "remote") {
+                sendRemoteCommand("selectTrack", { track: track });
+                return;
+            }
+            return origTriggerTrackPlayback.apply(this, arguments);
+        };
+        window.triggerTrackPlayback = triggerTrackPlayback;
+    }
+
+    window.toggleRemoteMode = function () {
+        const nextRole = remoteMode === "player" ? "remote" : "player";
+        remoteMode = nextRole;
+        localStorage.setItem(REMOTE_MODE_KEY, remoteMode);
+        updateRemoteModeButton();
+        fetch("/api/remote/role", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ clientId: clientId, role: nextRole })
+        }).catch(() => {});
+        if (remoteMode === "remote") {
+            const curAudio = typeof getActiveAudioDeck === "function" ? getActiveAudioDeck() : null;
+            if (curAudio && !curAudio.paused) {
+                curAudio.pause();
+            }
+            if (typeof showToast === "function") {
+                showToast("Modo Controle Remoto ativado: comandos vão para o PC.");
+            }
+        } else if (typeof showToast === "function") {
+            showToast("Modo Player ativado: tocando neste dispositivo.");
+        }
+    };
+
+    function applyRemoteStateToUi(state) {
+        if (!state) return;
+        if (state.track) {
+            const titleEl = document.getElementById("barTitle");
+            const artistEl = document.getElementById("barArtist");
+            if (titleEl && state.track.title) titleEl.textContent = state.track.title;
+            if (artistEl && state.track.artist !== undefined) artistEl.textContent = state.track.artist || "-";
+        }
+        const curr = Number(state.currentTime) || 0;
+        const dur = Number(state.duration) || 0;
+        const timeCurrEl = document.getElementById("timeCurrent");
+        const timeDurEl = document.getElementById("timeDuration");
+        const fillEl = document.getElementById("progressFill");
+        const scrubEl = document.getElementById("progressScrubber");
+        if (timeCurrEl) timeCurrEl.textContent = formatRemoteTime(curr);
+        if (timeDurEl) timeDurEl.textContent = formatRemoteTime(dur);
+        const pct = dur > 0 ? Math.max(0, Math.min(100, (curr / dur) * 100)) : 0;
+        if (fillEl) fillEl.style.width = `${pct}%`;
+        if (scrubEl) scrubEl.style.left = `${pct}%`;
+        if (typeof updatePlayPauseButtons === "function") {
+            updatePlayPauseButtons(Boolean(state.isPlaying));
+        }
+    }
+
+    function executeRemoteCommand(cmd) {
+        if (!cmd || !cmd.action) return;
+        const action = cmd.action;
+        const payload = cmd.payload || {};
+        if (action === "toggle" && origTogglePlayPause) {
+            origTogglePlayPause();
+        } else if (action === "next" && origManualTransition) {
+            origManualTransition("next");
+        } else if (action === "prev" && origManualTransition) {
+            origManualTransition("prev");
+        } else if (action === "seek" && origSeekToPercentage && typeof payload.pct === "number") {
+            origSeekToPercentage(payload.pct);
+        } else if (action === "selectTrack" && origTriggerTrackPlayback && payload.track) {
+            origTriggerTrackPlayback(payload.track);
+        }
+    }
+
+    async function remoteSyncTick() {
+        if (isRemoteSyncBusy) return;
+        isRemoteSyncBusy = true;
+        try {
+            if (remoteMode === "player") {
+                const res = await fetch(`/api/remote/state?after=${lastRemoteCmdSeq}`);
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.state && data.state.activePlayerId && data.state.activePlayerId !== clientId) {
+                        remoteMode = "remote";
+                        localStorage.setItem(REMOTE_MODE_KEY, remoteMode);
+                        updateRemoteModeButton();
+                        const curAudio = typeof getActiveAudioDeck === "function" ? getActiveAudioDeck() : null;
+                        if (curAudio && !curAudio.paused) curAudio.pause();
+                        applyRemoteStateToUi(data.state);
+                        return;
+                    }
+                    if (typeof data.lastSeq === "number" && data.lastSeq > lastRemoteCmdSeq) {
+                        lastRemoteCmdSeq = data.lastSeq;
+                    }
+                    if (Array.isArray(data.commands)) {
+                        for (const cmd of data.commands) {
+                            executeRemoteCommand(cmd);
+                        }
+                    }
+                }
+                const pos = typeof getCurrentPlaybackPosition === "function"
+                    ? getCurrentPlaybackPosition()
+                    : { curr: 0, dur: 0 };
+                const curAudio = typeof getActiveAudioDeck === "function" ? getActiveAudioDeck() : null;
+                const isPlaying = curAudio ? !curAudio.paused : false;
+                await fetch("/api/remote/state", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        track: typeof nowPlayingTrack !== "undefined" ? nowPlayingTrack : null,
+                        isPlaying: isPlaying,
+                        currentTime: pos.curr || 0,
+                        duration: pos.dur || 0
+                    })
+                }).catch(() => {});
+            } else {
+                const res = await fetch("/api/remote/state");
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.state && data.state.activePlayerId === clientId) {
+                        remoteMode = "player";
+                        localStorage.setItem(REMOTE_MODE_KEY, remoteMode);
+                        updateRemoteModeButton();
+                    }
+                    applyRemoteStateToUi(data.state);
+                }
+            }
+        } catch (e) {
+            // ignore transient network errors
+        } finally {
+            isRemoteSyncBusy = false;
+        }
+    }
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", updateRemoteModeButton);
+    } else {
+        updateRemoteModeButton();
+    }
+    setInterval(remoteSyncTick, 400);
+})();

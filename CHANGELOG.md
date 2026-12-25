@@ -196,3 +196,37 @@ lista com uma entrada por mudança significativa.
   - Bump de versão de cache dos assets (`v=20261123_51`) e rebuild de `player.html`.
 - **18:32** — Criação do arquivo de inicialização e diretrizes `.claude.md`:
   - Padronização de regras de arquitetura DSP, comandos de desenvolvimento (`server.py`, `build_full_player.py`), regras de documentação e diretrizes de interface para agentes Claude/Antigravity.
+- **19:40** — Correção real do bypass de restrição +18 (o `cookies.txt` sozinho não bastava mais — YouTube passou a exigir PO Token + solução de desafio JS mesmo com conta logada e idade verificada):
+  - Instalação do provedor de PO Token `bgutil-ytdlp-pot-provider` (pacote pip + servidor Node clonado/compilado em `C:\Users\Mbello\tools\bgutil-ytdlp-pot-provider`, fora do repositório), iniciado via `start_pot_server.bat` na porta `127.0.0.1:4416`.
+  - Instalação do solver de desafio JS (`yt-dlp-ejs` + runtime Deno via `winget install DenoLand.Deno`), detectado automaticamente pelo yt-dlp.
+  - `cookies.txt` mesclado: mantém os cookies do Instagram (fallback do `igtoyt`) e passou a incluir cookies reais de sessão logada do YouTube (`SID`, `LOGIN_INFO`, `__Secure-1PSID`, etc.), exportados de uma conta com idade verificada.
+  - Confirmado funcionando contra um vídeo +18 real (`J1Gyi8xo0tM`): extração passou a retornar formatos de áudio reais em vez de bloquear com "Sign in to confirm your age".
+  - Documentado em `CLAUDE.md` para instâncias futuras do agente.
+- **20:05** — Movido o servidor do PO Token (`bgutil-ytdlp-pot-provider`) do diretório temporário pra local permanente `C:\Users\Mbello\tools\bgutil-ytdlp-pot-provider`, fora do repositório; criado `start_pot_server.bat` na raiz pra subir ele antes de `python server.py`.
+- **20:40** — Teste geral do player + revisão de `server.py` (sem alterações de código, só diagnóstico e documentação):
+  - **Achado crítico**: o `winget install DenoLand.Deno` só atualiza o PATH que processos *novos* herdam — um `server.py` já rodando (ou iniciado num shell aberto antes da instalação) fica sem `deno` no PATH, e aí `get_audio_info` falha com "Requested format is not available" pra faixas normais e +18 igualmente, sendo classificado erroneamente como "restrição +18" pelo `skipUnplayableTrack`. Reiniciar o terminal/servidor depois de instalar o Deno resolve.
+  - Confirmado ao vivo: 3 faixas da biblioteca que pareciam "+18" na real falhavam só por isso; reiniciando `server.py` com o Deno no PATH, as mesmas faixas tocaram normal.
+  - Revisão completa de `server.py` (1661 linhas): nenhum lock protege leitura-modificação-escrita dos JSONs compartilhados (`pending_queue.json`, `complete_library.json`, `playback_history.json`, `track_stats.json`) sob o `ThreadingMixIn` — risco real de corrida/corrupção em cliques quase simultâneos. `/api/sync-youtube` chama `subprocess.run(["python", ...])` em vez de `sys.executable`. Só `load_queue()` tem cache por mtime; os outros JSONs grandes são relidos do disco a cada request. Detalhes e linhas exatas em `CLAUDE.md`.
+  - Nenhum erro de JS no console nas telas testadas (biblioteca, play/pause, Pesquisa Livre com busca real, Equalizador).
+- **21:10** — Correção dos bugs de corrida/otimização achados na revisão (sem mudança de comportamento visível, só robustez):
+  - `_FILE_LOCK` (trava global) agora protege toda leitura-modificação-escrita dos JSONs compartilhados: fila, biblioteca, histórico, estatísticas.
+  - `write_json_atomic()` (escreve em `.tmp` e troca com `os.replace`) evita truncar o arquivo se o processo cair no meio da escrita.
+  - `load_library()`/`save_library()` e `load_history()`/`save_history()` centralizam e cacheiam (por mtime, no caso da biblioteca) o acesso a `complete_library.json`/`playback_history.json`, eliminando releitura do disco a cada request.
+  - `/api/sync-youtube` agora usa `sys.executable` em vez do literal `"python"`.
+  - POST com JSON inválido agora retorna `400` em vez de virar `{}` silenciosamente.
+  - Validado: `pytest tests/` (43/43), smoke test via curl de fila/biblioteca/histórico/stats/JSON inválido, e teste manual no navegador sem novos erros de console.
+- **2026-11-27** — Revisão com o contrato-de-backend (3 rodadas de avaliador independente + bench) sobre as correções de 21:10:
+  - `_FILE_LOCK` virou `RLock` e passou a cobrir a sincronização de `track_stats.json` com o histórico, que também roda em GETs (curadoria/descoberta) e perdia incrementos de "tocou".
+  - `load_library()` devolve cópia; o cache só muda depois que a gravação dá certo (antes uma falha de gravação deixava a memória diferente do disco).
+  - `write_json_atomic()` tenta o `os.replace` de novo quando o Windows bloqueia (`WinError 5` com leitura concorrente) — antes a escrita se perdia em silêncio.
+  - `seen_suggested_ids.json` com trava, mescla e escrita atômica.
+  - `/api/spotify/playlists` com cache da resposta já serializada: 45 → ~600 req/s com 10 conexões simultâneas.
+  - POST com JSON que não é objeto → 400; falha ao gravar o histórico → 500 em vez de "ok"; subprocesso do sync com timeout.
+  - 15 testes novos em `tests/test_server_persistence.py` (58/58).
+- **2026-11-27 (2)** — Logging, HTTP/1.1 e o que faltava da revisão:
+  - Todos os `print` viraram `logging` com data/hora e nível; o log de acesso por requisição foi pra DEBUG (`LOG_LEVEL=DEBUG` mostra). Terminal limpo sob carga.
+  - Erro 500 não devolve mais detalhe interno pro navegador; o stack trace fica só no log.
+  - HTTP/1.1 com keep-alive: a mesma conexão serve várias requisições. Ajustes pra nada ficar pendurado: OPTIONS com `Content-Length: 0`, stream de áudio fecha a conexão quando o YouTube não manda tamanho e responde 502 em falha de rede, rede de segurança pra rota sem resposta, conexão ociosa fecha em 75 s.
+  - Leitura estrita também na fila, estatísticas e "já vistos": arquivo corrompido não é mais sobrescrito.
+  - `json_store.py`: trava entre processos; o `sync_pending_queue.py` não apaga mais faixas adicionadas pelo player durante a sincronização.
+  - Vazão com 10 conexões: de +29% a +1544% por rota. 73 testes.
