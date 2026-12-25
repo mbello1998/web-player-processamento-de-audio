@@ -182,6 +182,18 @@ Abaixo está o registro cronológico de cada evolução, implementação e corre
   - Benchmark local criado em `bench_cdn.py` (6 cenários com CDN simulada, sem risco de rate-limit/403): pontuação geral **97.8/100** (chunk ótimo confirmado em **256 KB** = `129.4 MB/s`).
   - Tuning adicional no servidor: cache LRU em RAM dos primeiros 256 KB (`_CDN_HEAD_CACHE`, máx 32 faixas, TTL 10 min), instância `yt_dlp.YoutubeDL` reutilizável por thread (`_get_thread_ydl()`), `request_queue_size = 64` e `TCP_NODELAY` no `ThreadingMusicServer`. (`player_skip=["webpage","configs"]` foi revertido por causar `"Sign in to confirm you're not a bot"` no YouTube.)
   - Benchmark `bench_cdn.py` expandido para 8 cenários: pontuação geral **98.2/100** (C7 RAM head cache `-99.97%`, C8 init `YoutubeDL` `72.59 -> 0.0005 ms/faixa`).
+- **Resultados antes vs depois (`bench_cdn.py`)**:
+  - C1 Handshake/TTFB: `80.7 -> 29.5 ms` (**-63.4%**)
+  - C2 10 Seeks/Range: `851 -> 302 ms` (**-64.5%**)
+  - C3 6 reqs simultâneas: `6 -> 1` extração (**-83%**)
+  - C4 Chunk 4 MB: `64K = 123.6` → `128K = 131.9` / `256K = 129.7 MB/s` (**+6.7%**)
+  - C5 Origem disco local: `0.17 ms` vs `29.7 ms` CDN (**-99.4%**) / `~1170 ms` HLS síncrono
+  - C6 Troca de faixa com prewarm: `296.3 -> 30.4 ms` (**-89.7%**)
+  - C7 Probe inicial RAM 256 KB LRU: `29.5 -> 0.009 ms` (**-99.97%**)
+  - C8 Init `YoutubeDL` thread-local: `72.59 -> 0.0005 ms` (**-100.0%**)
+- **Testes validados**:
+  - `py -m pytest tests/ -q`: **76 passed** (12.78s).
+  - Auditoria Playwright (`http://localhost:5050/player.html`): **22/22 PASS | 0 FAIL | 0 page errors | 0 console errors** (Pro Audio, Stems 8 perfis, BPM Sync/keylock, Silêncio intro/outro, FX/crossover, Drop Hunter e prewarm).
 
 ---
 

@@ -230,3 +230,34 @@ lista com uma entrada por mudança significativa.
   - Leitura estrita também na fila, estatísticas e "já vistos": arquivo corrompido não é mais sobrescrito.
   - `json_store.py`: trava entre processos; o `sync_pending_queue.py` não apaga mais faixas adicionadas pelo player durante a sincronização.
   - Vazão com 10 conexões: de +29% a +1544% por rota. 73 testes.
+
+## 2026-12-25
+
+- **Correções pós-atualização do yt-dlp** (`server.py`, `assets/js/player.js`, `player_template.html`, `player.html`):
+  - **Demora para iniciar / trocar faixa**: o flag permanente `_YOUTUBE_USE_HLS` foi trocado por `_YOUTUBE_USE_HLS_UNTIL` (TTL de 10 min, depois tenta URL direta de novo), com lock single-flight por `video_id` (`_HLS_LOCKS`) e `ensure_youtube_hls_cached()` com `-nostdin`. `prewarm_audio_cache()` passou a pré-aquecer também o cache HLS, e `updateUpcomingTrackUI()` dispara `POST /api/audio/prewarm` para a próxima faixa.
+  - **BPM Sync ficando acelerado sozinho**: `triggerCrossfade()` agora protege os callbacks tardios de `loadAudioSourceForDeck()` e `toAudio.play()` com `currentTransitionId` e `beatmatchHandled`, evitando que `playbackRate` seja sobrescrito de volta para `beatmatchRate` após a rampa; o watchdog também restaura `currentPlaybackSpeed`.
+  - **Eliminador universal de silêncio**: `startTimeMonitor()` agora usa `measureRealAudioEnergy()` em todos os modos DJ (com `engineMode === "audio"` e `smartSilenceMode !== "off"`), pulando antes do silêncio final (`curr >= 15`, `remaining <= 20`, 2 ticks de energia baixa) e pulando/catalogando silêncio inicial no modo `auto`.
+  - Cache-busting atualizado (`player.js?v=20261225_01`) e `player.html` recompilado (`build_full_player.py`).
+- **Otimização de CDN & servidor (`server.py`)**:
+  - Pool HTTPS keep-alive com `urllib3.PoolManager` (`_CDN_POOL`, `num_pools=16`, `maxsize=32`, `connect=5s`, `read=15s`) e chunks de **256 KB** (`_STREAM_CHUNK_SIZE`) no proxy da CDN e no `_serve_file_with_range()`.
+  - Lock single-flight (`_INFO_LOCKS`) em `get_audio_info()` (+ `noplaylist: True`, `socket_timeout: 8`) evitando chamadas duplicadas ao `yt-dlp`.
+  - Lookup direto no cache em disco (`_get_cached_hls_file`, com regex contra path traversal) antes de consultar `yt-dlp`/CDN, sobrevivendo a reinícios do servidor.
+  - Cache LRU em RAM dos primeiros 256 KB (`_CDN_HEAD_CACHE`, máx 32 faixas ≈ 8 MB, TTL 10 min) populado pelo `prewarm_audio_cache()` e servido direto para `Range` probes iniciais.
+  - Instância `yt_dlp.YoutubeDL` reutilizável por thread (`_get_thread_ydl()`, recriada só quando o `mtime` de `cookies.txt` muda).
+  - Tuning TCP no `ThreadingMusicServer`: `request_queue_size = 64` e `TCP_NODELAY` ativo.
+  - **Rollback seguro**: `player_skip=["webpage", "configs"]` foi testado e revertido por causar `"Sign in to confirm you're not a bot"` no YouTube (cookies válidos confirmados; faltava o contexto `visitor_data` da página).
+- **Benchmark de CDN (`bench_cdn.py`, 8 cenários locais sem risco de 403)**:
+  - Pontuação geral: **98.2 / 100** (subiu de 97.8/100).
+  - C1 Cold start / Handshake (TTFB): `80.7 ms -> 29.5 ms` (**-63.4%**, `0` novas conexões).
+  - C2 10 Seeks / Range sequenciais: `851 ms -> 302 ms` (p95 `98.9 -> 30.6 ms`, **-64.5%**).
+  - C3 6 requisições simultâneas (single-flight): `6 -> 1` extração `yt-dlp` (**-83%**).
+  - C4 Tamanho de chunk (4 MB): `64K = 123.6 MB/s`, `128K = 131.9 MB/s`, `256K = 129.7 MB/s`, `512K = 129.2 MB/s` (**+6.7%**).
+  - C5 Origem: HLS síncrono `~1170 ms` / CDN direta `29.7 ms` vs disco local **`0.17 ms`** (**-99.4%**).
+  - C6 Troca de faixa: `296.3 ms -> 30.4 ms` com prewarm (**-89.7%**).
+  - C7 Probe inicial (`Range`): `29.5 ms -> 0.009 ms` com RAM head cache (**-99.97%**).
+  - C8 Init `YoutubeDL`/faixa: `72.59 ms -> 0.0005 ms` thread-local (**-100.0%**).
+- **Testes e validação**:
+  - `node --check assets/js/player.js`: OK.
+  - `py -m py_compile server.py`: OK.
+  - `py -m pytest tests/ -q`: **76 passed** (12.78s).
+  - Auditoria geral via Playwright no player real (`http://localhost:5050/player.html`): **22/22 PASS | 0 FAIL | 0 page errors | 0 console errors** cobrindo Pro Audio/volume/mute/Studio Pro, Stems (8 perfis), BPM Sync/keylock/guard, Silêncio (intro + outro), DJ FX (`airhorn`, `dub_echo`), crossover 3 bandas (`0% -> 50% -> 100%`), `triggerCrossfade`/`cancelTransition`, Drop Hunter e prewarm.
