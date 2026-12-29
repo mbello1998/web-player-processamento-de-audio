@@ -261,3 +261,10 @@ lista com uma entrada por mudança significativa.
   - `py -m py_compile server.py`: OK.
   - `py -m pytest tests/ -q`: **76 passed** (12.78s).
   - Auditoria geral via Playwright no player real (`http://localhost:5050/player.html`): **22/22 PASS | 0 FAIL | 0 page errors | 0 console errors** cobrindo Pro Audio/volume/mute/Studio Pro, Stems (8 perfis), BPM Sync/keylock/guard, Silêncio (intro + outro), DJ FX (`airhorn`, `dub_echo`), crossover 3 bandas (`0% -> 50% -> 100%`), `triggerCrossfade`/`cancelTransition`, Drop Hunter e prewarm.
+
+## 2026-12-29
+
+- **Pesquisa Livre & Histórico (`assets/js/player.js`)**:
+  - Corrigido `addTrackToPlaylist()` (branch `isSearchCard`) para re-renderizar `renderSearchResults()` ao salvar, exibindo imediatamente `Na Playlist` + `Mover`.
+  - Adicionado `removeTrackFromLibraryQuick(videoId)` para remover da biblioteca ao clicar de volta em `Na Playlist` (Pesquisa Livre) ou `Na Biblioteca` (Histórico), voltando para `Favoritar` / `Salvar na Biblioteca` e ocultando `Mover`.
+  - Cache-busting atualizado (`player.js?v=20261229_02`), `player.html` recompilado e validado via Playwright (`PESQUISA_LIVRE: PASS`, `HISTORICO: PASS`, `0 page errors`).

@@ -3605,23 +3605,11 @@ function updateUpcomingTrackUI() {
             if (cardElement && !isSearchCard && !isQueueCard) {
                 cardElement.classList.add("card-fly-out");
             } else if (isSearchCard) {
-                // Atualização visual imediata in-loco para feedback tátil instantâneo sem sumir com a música da tela
+                // Atualização visual imediata in-loco para feedback tátil instantâneo
                 const btnFav = cardElement.querySelector(".btn-add-playlist");
                 if (btnFav) {
-                    btnFav.classList.add("in-library");
-                    btnFav.removeAttribute("onclick");
-                    btnFav.style.background = "rgba(0, 230, 118, 0.15)";
-                    btnFav.style.borderColor = "rgba(0, 230, 118, 0.4)";
-                    btnFav.style.color = "#00e676";
-                    btnFav.title = `Salva na sua biblioteca (Aba: ${targetCategory})`;
-                    btnFav.innerHTML = `${window.uiIcon("star")} Na Playlist`;
-                }
-                const badgeSource = cardElement.querySelector(".badge-source");
-                if (badgeSource) {
-                    badgeSource.style.background = "rgba(0, 230, 118, 0.15)";
-                    badgeSource.style.color = "#00e676";
-                    badgeSource.style.border = "1px solid rgba(0, 230, 118, 0.3)";
-                    badgeSource.innerHTML = `${window.uiIcon("check")} Na Biblioteca`;
+                    btnFav.disabled = true;
+                    btnFav.innerHTML = `${window.uiIcon("hourglass")} Salvando...`;
                 }
             }
 
@@ -3659,6 +3647,9 @@ function updateUpcomingTrackUI() {
                 localStorage.setItem("pref_last_added_id", lastAddedVideoId);
 
                 // 5. Atualiza status no frontend
+                if (isSearchCard && typeof renderSearchResults === "function" && browseView === "search") {
+                    renderSearchResults();
+                }
                 if (!isSearchCard && !isQueueCard) {
                     setTimeout(() => {
                         if (cardElement && cardElement.parentNode) {
@@ -8886,7 +8877,8 @@ function triggerCrossfade(nextTrack) {
                             ${window.uiIcon("radio")} Parecidas
                         </button>
                         ${inLibrary 
-                            ? `<button class="btn-add-playlist" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Esta música já está salva na sua biblioteca">${window.uiIcon("star")} Na Playlist</button>`
+                            ? `<button class="btn-add-playlist in-library" onclick="removeTrackFromLibraryQuick('${item.video_id}')" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Clique para remover da biblioteca">${window.uiIcon("check")} Na Playlist</button>
+                               <button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${item.video_id}', '${escapeQuotes(item.title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>`
                             : `<button class="btn-add-playlist" onclick="addSearchTrackToPlaylist(${idx})" title="Salvar permanentemente na sua Playlist/Biblioteca">${window.uiIcon("star")} Favoritar</button>`
                         }
                         ${(() => {
@@ -10933,7 +10925,7 @@ function triggerCrossfade(nextTrack) {
                             <button class="btn-history-play" onclick="playHistoryTrackByIndex(${idx})" title="Tocar esta faixa agora">▶</button>
                             ${inLib ? `
                                 <div style="display: flex; gap: 5px; align-items: center;">
-                                    <span class="history-saved-badge" title="Esta música já está na sua biblioteca"><svg class="ui-icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg> Na Biblioteca</span>
+                                    <button type="button" class="history-saved-badge" onclick="removeTrackFromLibraryQuick('${track.video_id}')" style="cursor: pointer;" title="Clique para remover da biblioteca"><svg class="ui-icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg> Na Biblioteca</button>
                                     <button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${track.video_id}', '${escapeQuotes(track.title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>
                                     <button class="btn-remove-lib-card" onclick="openConfirmRemoveModal(null, null, '${track.video_id}')" title="Remover da biblioteca"><svg class="ui-icon" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg></button>
                                 </div>
@@ -11012,7 +11004,7 @@ function triggerCrossfade(nextTrack) {
                         actionsBox.innerHTML = `
                             <button class="btn-history-play" onclick="playHistoryTrackByIndex(0)" title="Tocar esta faixa agora">▶</button>
                             <div style="display: flex; gap: 5px; align-items: center;">
-                                <span class="history-saved-badge" title="Esta música já está na sua biblioteca"><svg class="ui-icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg> Na Biblioteca</span>
+                                <button type="button" class="history-saved-badge" onclick="removeTrackFromLibraryQuick('${videoId}')" style="cursor: pointer;" title="Clique para remover da biblioteca"><svg class="ui-icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg> Na Biblioteca</button>
                                 <button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${videoId}', '${escapeQuotes(title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>
                                 <button class="btn-remove-lib-card" onclick="openConfirmRemoveModal(null, null, '${videoId}')" title="Remover da biblioteca"><svg class="ui-icon" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg></button>
                             </div>
@@ -11035,6 +11027,46 @@ function triggerCrossfade(nextTrack) {
                 }
             }
         }
+
+        async function removeTrackFromLibraryQuick(videoId) {
+            if (!videoId) return;
+            try {
+                const res = await fetch("/api/library/remove", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ video_id: videoId })
+                });
+                const data = await res.json();
+                if (data.status === "ok" || data.success) {
+                    for (const cat of CATEGORIES) {
+                        if (DATA[cat]) {
+                            DATA[cat] = DATA[cat].filter(t => t.video_id !== videoId);
+                        }
+                    }
+                    if (typeof freeSearchResults === "object" && freeSearchResults) {
+                        ["tracks", "library_tracks", "youtube_tracks"].forEach(k => {
+                            if (Array.isArray(freeSearchResults[k])) {
+                                freeSearchResults[k].forEach(t => {
+                                    if (t && t.video_id === videoId) t.in_library = false;
+                                });
+                            }
+                        });
+                    }
+                    updateLibraryCounters();
+                    renderAllActiveLists();
+                    const histModal = document.getElementById("historyModal");
+                    if (histModal && histModal.classList.contains("open")) {
+                        renderHistoryModalList();
+                    }
+                    showToast(`${window.uiIcon("trash")} Música removida da biblioteca.`);
+                } else {
+                    showToast("Erro ao remover música da biblioteca.");
+                }
+            } catch (e) {
+                showToast("Erro de rede ao remover música.");
+            }
+        }
+        window.removeTrackFromLibraryQuick = removeTrackFromLibraryQuick;
 
         async function clearPlaybackHistory() {
             if (!(await confirmToast("Deseja realmente limpar todo o histórico recente de reprodução?"))) return;

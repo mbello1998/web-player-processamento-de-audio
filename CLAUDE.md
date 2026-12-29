@@ -99,7 +99,11 @@ Verified after the change: `pytest tests/` (igtoyt, unaffected) still 43/43; man
     - `updateUpcomingTrackUI()` now triggers `POST /api/audio/prewarm` for the next track (`prewarmedUpcomingId`), eliminating the wait between songs when HLS caching is active.
     - `triggerCrossfade()` guards `loadAudioSourceForDeck().then()` and `toAudio.play().then()` with `currentTransitionId` and `beatmatchHandled` so late audio loads never overwrite `playbackRate` back to `beatmatchRate` after the ramp completes; `transitionWatchdogTimer` resets `playbackRate = currentPlaybackSpeed`.
     - `startTimeMonitor()` adds universal real-time silence elimination via `measureRealAudioEnergy()` across all `djPlayMode` modes (not just `drop`): skips trailing silence (`curr >= 15`, `remaining <= 20`, 2 low-energy ticks) and auto-skips/records leading intro silence in `smartSilenceMode === "auto"` (non-`drop`).
-  - `player_template.html` bumped `player.js?v=20261225_01` and regenerated `player.html`.
+  - `player_template.html` bumped `player.js?v=20261229_02` and regenerated `player.html`.
+- **Free search (`Pesquisa Livre`) & History (`Histórico`) favorite/remove/move toggle (2026-12-29)**:
+  - `assets/js/player.js`: added `removeTrackFromLibraryQuick(videoId)` (`POST /api/library/remove` + updates `DATA`, counters, `renderAllActiveLists()` and `renderHistoryModalList()`).
+  - `addTrackToPlaylist()` (`isSearchCard` branch) now re-renders `renderSearchResults()` after saving so `Na Playlist` (clickable to remove) + `Mover` appear immediately; `renderHistoryModalList()` and `saveHistoryTrackToLibrary()` also make `Na Biblioteca` clickable to remove and hide `Mover`.
+  - Verified live via Playwright (`test_fav_move_toggle.py`): Pesquisa Livre + Histórico toggle cycles PASS, 0 page errors.
 - **CDN streaming optimizations (2026-12-25)**:
   - `server.py`: replaced per-request `urllib.request.urlopen()` with a persistent `urllib3.PoolManager` (`_CDN_POOL`, keep-alive TCP/TLS reuse, `connect=5s`, `read=15s`, `256 KB` chunks via `_STREAM_CHUNK_SIZE`).
   - Added single-flight per-`video_id` lock (`_INFO_LOCKS`) in `get_audio_info()` (+ `noplaylist: True`, `socket_timeout: 8`) so concurrent `/api/audio/info` and `/api/audio/stream` don't call `yt-dlp` twice.
