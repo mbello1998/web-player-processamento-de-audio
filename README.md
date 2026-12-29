@@ -194,7 +194,7 @@ Abaixo está o registro cronológico de cada evolução, implementação e corre
 - **Testes validados**:
   - `py -m pytest tests/ -q`: **76 passed** (12.78s).
   - Auditoria Playwright (`http://localhost:5050/player.html`): **22/22 PASS | 0 FAIL | 0 page errors | 0 console errors** (Pro Audio, Stems 8 perfis, BPM Sync/keylock, Silêncio intro/outro, FX/crossover, Drop Hunter e prewarm).
-- **2026-12-29 — Pesquisa Livre & Histórico (`assets/js/player.js`)**: ao favoritar na Pesquisa Livre, o card já troca para `Na Playlist` + `Mover`; clicar de volta em `Na Playlist` (Pesquisa Livre) ou `Na Biblioteca` (Histórico) remove da biblioteca, volta para `Favoritar`/`Salvar na Biblioteca` e oculta `Mover`. Validado via Playwright (`0` erros). `player.js?v=20261229_02` e `player.html` recompilado.
+- **2026-12-29 — Todas as Playlists, Pesquisa Livre & Histórico (`assets/js/player.js`)**: ao favoritar, o card troca para `Na Playlist` + `Mover`; clicar de volta em `Na Playlist` / `Na Biblioteca` remove da biblioteca, volta para `Favoritar`/`Salvar na Biblioteca` e oculta `Mover` (aplicado em Pesquisa Livre, Fila, Sugestões, Novidades, Curadoria Descoberta e Histórico). Validado via Playwright (`0` erros). `player.js?v=20261229_03` e `player.html` recompilado.
 
 ---
 

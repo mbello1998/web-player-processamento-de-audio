@@ -267,4 +267,5 @@ lista com uma entrada por mudança significativa.
 - **Pesquisa Livre & Histórico (`assets/js/player.js`)**:
   - Corrigido `addTrackToPlaylist()` (branch `isSearchCard`) para re-renderizar `renderSearchResults()` ao salvar, exibindo imediatamente `Na Playlist` + `Mover`.
   - Adicionado `removeTrackFromLibraryQuick(videoId)` para remover da biblioteca ao clicar de volta em `Na Playlist` (Pesquisa Livre) ou `Na Biblioteca` (Histórico), voltando para `Favoritar` / `Salvar na Biblioteca` e ocultando `Mover`.
-  - Cache-busting atualizado (`player.js?v=20261229_02`), `player.html` recompilado e validado via Playwright (`PESQUISA_LIVRE: PASS`, `HISTORICO: PASS`, `0 page errors`).
+  - Aplicado em todas as listas/playlists do player (`renderSearchResults`, `renderQueueList`, `renderSuggestionsList`, `loadTrackCurationNovidades`/`saveTrackNovidadeToLibrary`, `curationDiscoveryTrackCardHtml` e Histórico).
+  - Cache-busting atualizado (`player.js?v=20261229_03`), `player.html` recompilado e validado via Playwright (`PESQUISA_LIVRE: PASS`, `HISTORICO: PASS`, `SUGESTOES: PASS`, `CURADORIA_DESCOBERTA: PASS`, `0 page errors`).

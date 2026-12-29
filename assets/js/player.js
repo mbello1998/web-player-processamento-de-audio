@@ -3650,6 +3650,9 @@ function updateUpcomingTrackUI() {
                 if (isSearchCard && typeof renderSearchResults === "function" && browseView === "search") {
                     renderSearchResults();
                 }
+                if (isQueueCard && typeof loadQueue === "function" && browseView === "queue") {
+                    loadQueue();
+                }
                 if (!isSearchCard && !isQueueCard) {
                     setTimeout(() => {
                         if (cardElement && cardElement.parentNode) {
@@ -8377,7 +8380,8 @@ function triggerCrossfade(nextTrack) {
                             ${window.uiIcon("radio")} Parecidas
                         </button>
                         ${inLibrary 
-                            ? `<button class="btn-add-playlist in-library" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Esta música já está salva na sua biblioteca">${window.uiIcon("star")} Na Playlist</button>`
+                            ? `<button class="btn-add-playlist in-library" onclick="removeTrackFromLibraryQuick('${item.video_id}')" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Clique para remover da biblioteca">${window.uiIcon("check")} Na Playlist</button>
+                               <button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${item.video_id}', '${escapeQuotes(item.title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>`
                             : `<button class="btn-add-playlist" onclick="addQueueTrackToPlaylist(${idx})" title="Salvar permanentemente na sua Playlist/Biblioteca">${window.uiIcon("star")} Favoritar</button>`
                         }
                         <button class="btn-add-queue" onclick="removeFromQueue('${item.video_id}')" title="Remover da fila">Remover</button>
@@ -8565,9 +8569,11 @@ function triggerCrossfade(nextTrack) {
                         <button class="btn-similar-card" onclick="findSimilarToSuggestionTrack(${idx})" title="Buscar músicas semelhantes no mesmo ritmo e BPM com IA">
                             ${window.uiIcon("radio")} Parecidas
                         </button>
-                        <button class="btn-add-playlist" onclick="addSuggestionTrackToPlaylist(${idx})" title="Salvar permanentemente na sua Playlist/Biblioteca">
-                            ${window.uiIcon("star")} + Playlist
-                        </button>
+                        ${isTrackInLibrary(item.video_id)
+                            ? `<button class="btn-add-playlist in-library" onclick="removeTrackFromLibraryQuick('${item.video_id}')" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Clique para remover da biblioteca">${window.uiIcon("check")} Na Playlist</button>
+                               <button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${item.video_id}', '${escapeQuotes(item.title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>`
+                            : `<button class="btn-add-playlist" onclick="addSuggestionTrackToPlaylist(${idx})" title="Salvar permanentemente na sua Playlist/Biblioteca">${window.uiIcon("star")} Favoritar</button>`
+                        }
                         ${(() => {
                             const qIdx = pendingQueue.findIndex(q => q.video_id === item.video_id);
                             if (qIdx !== -1) {
@@ -10680,7 +10686,11 @@ function triggerCrossfade(nextTrack) {
                             </div>
                             <div class="history-actions">
                                 <button class="btn-history-play" onclick="playCustomTrack('${track.video_id}', '${escapeQuotes(track.title)}', '${escapeQuotes(track.artist || '')}', '${escapeQuotes(track.category || '')}', 'Novidade Curadoria', ${bpmVal})" title="Tocar esta faixa agora">▶</button>
-                                <button class="btn-add-playlist" onclick="saveTrackNovidadeToLibrary(${idx})" title="Salvar na sua biblioteca">${window.uiIcon("star")} + Playlist</button>
+                                ${isTrackInLibrary(track.video_id)
+                                    ? `<button class="btn-add-playlist in-library" onclick="removeTrackFromLibraryQuick('${track.video_id}')" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Clique para remover da biblioteca">${window.uiIcon("check")} Na Playlist</button>
+                                       <button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${track.video_id}', '${escapeQuotes(track.title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>`
+                                    : `<button class="btn-add-playlist" onclick="saveTrackNovidadeToLibrary(${idx})" title="Salvar na sua biblioteca">${window.uiIcon("star")} + Playlist</button>`
+                                }
                                 <button class="btn-add-queue" onclick="addCustomTrackToQueue('${track.video_id}', '${escapeQuotes(track.title)}', '${escapeQuotes(track.artist || '')}', '${escapeQuotes(track.category || '')}', 'Novidade Curadoria', ${bpmVal})">+ Fila</button>
                             </div>
                         </div>
@@ -10715,12 +10725,12 @@ function triggerCrossfade(nextTrack) {
             if (!track) return;
             const res = await saveHistoryTrackToLibrary(track.video_id, track.title, track.artist || "", track.category || "Outros", track.bpm || 128);
             if (res) {
-                const btn = document.querySelector(`#trackNovidadeCard_${idx} .btn-add-playlist`);
-                if (btn) {
-                    btn.innerHTML = `${window.uiIcon("check")} Salvo`;
-                    btn.disabled = true;
-                    btn.style.background = "rgba(0, 230, 118, 0.2)";
-                    btn.style.color = "#00e676";
+                const actions = document.querySelector(`#trackNovidadeCard_${idx} .history-actions`);
+                if (actions) {
+                    const btn = actions.querySelector(".btn-add-playlist");
+                    if (btn) {
+                        btn.outerHTML = `<button class="btn-add-playlist in-library" onclick="removeTrackFromLibraryQuick('${track.video_id}')" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Clique para remover da biblioteca">${window.uiIcon("check")} Na Playlist</button><button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${track.video_id}', '${escapeQuotes(track.title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>`;
+                    }
                 }
             }
         }
@@ -10763,7 +10773,11 @@ function triggerCrossfade(nextTrack) {
                     </div>
                     <div class="history-actions">
                         <button class="btn-history-play" onclick="playCurationDiscoveryTrack(${favIdx}, ${trackIdx})" title="Tocar esta faixa agora">▶</button>
-                        <button class="btn-add-playlist" onclick="saveCurationDiscoveryTrack(${favIdx}, ${trackIdx})" title="Salvar permanentemente na sua Playlist/Biblioteca">${window.uiIcon("star")} + Playlist</button>
+                        ${isTrackInLibrary(t.video_id)
+                            ? `<button class="btn-add-playlist in-library" onclick="removeTrackFromLibraryQuick('${t.video_id}')" style="background: rgba(0, 230, 118, 0.15); border-color: rgba(0, 230, 118, 0.4); color: #00e676;" title="Clique para remover da biblioteca">${window.uiIcon("check")} Na Playlist</button>
+                               <button class="btn-move-card" onclick="openMovePlaylistModalByVideoId('${t.video_id}', '${escapeQuotes(t.title)}')" title="Mover para outra playlist">${window.uiIcon("folder")} Mover</button>`
+                            : `<button class="btn-add-playlist" onclick="saveCurationDiscoveryTrack(${favIdx}, ${trackIdx})" title="Salvar permanentemente na sua Playlist/Biblioteca">${window.uiIcon("star")} + Playlist</button>`
+                        }
                         <button class="btn-add-queue" onclick="queueCurationDiscoveryTrack(${favIdx}, ${trackIdx})">+ Fila</button>
                     </div>
                 </div>
